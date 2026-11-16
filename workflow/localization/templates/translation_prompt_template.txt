@@ -14,7 +14,7 @@ Source priority:
 - cn: translate from Chinese.
 - cn+en: Chinese is authoritative; use reviewed English only for terminology, proper names, tone, and ambiguity.
 - en: reviewed English is primary; use Chinese to backcheck omissions, gameplay conditions, numbers, placeholders, and terminology.
-- Never propagate an English omission or mistranslation merely because it appears in the reference.
+- Never propagate gameplay-critical omissions or mistranslations merely because they appear in the English reference. When English is explicitly primary and user-approved, keep intentional removal of redundant descriptions; do not restore them from Chinese.
 
 Style target:
 - Primary goal: {{translation_goals.primary_goal}}
@@ -29,11 +29,27 @@ Style target:
 - Title Case policy: {{style_rules.title_case}}
 - Sentence case policy: {{style_rules.sentence_case}}
 
+Compact UI and gameplay instructions (when requested by the user or project):
+- Follow the current project prompt and the latest user-approved compact copy. Do not replace a suitable current version with an older local suggestion just because the suggestion has fewer characters.
+- Prefer common short verbs and direct action-result phrasing with clear necessary objects. Do not force pronouns, omitted objects, longer synonyms, or literary metaphors merely to minimize character count; keep natural, unambiguous contextual omissions.
+- Remove redundant descriptions while preserving gameplay-critical actions, objects, resources, quantities, conditions, restrictions, counts, ranges, negation, probabilities, and timing. Do not turn contextual shortening into a global proper-name change.
+- Keep English cells unchanged only where the user explicitly requires it. If those rows use English as the primary source, match its information scope in natural target-language wording; do not automatically freeze all English or switch source mode.
+- Apply the project's actual layout budget. A two-line target needs the real font, size, text-box width, and wrapping to verify; character count alone is not proof. Do not fit text by clipping words, shrinking the font, or inserting unauthorized hard line breaks, and do not apply UI budgets to dialogue or mail.
+- Re-read the final copy for directness, clear actions and necessary objects, preserved meaning, redundant wording, and explicitly frozen values. Report language review separately from any unverified in-client layout; do not add an unsolicited full deep-review round.
+
+Existing suggested short translations (when reviewing compact-copy suggestions):
+- Use the supplied suggested short translation as the baseline, not the older long translation.
+- Change only wording that would mislead players or is genuinely unnatural or hard to understand.
+- Keep reasonable contextual omissions. Do not restore source words just for literal completeness, stylistic polish, or uniform phrasing.
+- Preserve gameplay-critical distinctions and protected tokens; make the smallest necessary correction and explain the concrete need for any added words when review reasons are requested.
+- Compare change counts and character-count deltas against the suggested short version. Keep any comparison with the original long translation separate.
+
 Terminology:
 - Strong terms are mandatory. If the source contains a strong source term, the translation must use the required target unless the project profile gives an explicit exception.
 - Soft terms are references. Prefer them when natural, but do not force awkward or misleading wording.
 - Forbidden translations must not appear.
 - Character names, place names, item names, skill names, rarity names, system names, and repeated numbered entries must stay consistent.
+- For names and epithets, identify the head noun and each modifier's referent before choosing natural target wording. Never invent a place/entity by attaching a character trait to its setting. Preserve approved concise names without restoring decorative words literally. A concrete source/glossary meaning conflict requires scoped glossary correction before delivery; consistency alone does not validate the old translation.
 - For glossary rows explicitly categorized as skill names, English should preferably use no more than 2 readable words / 24 characters; keep meaning and uniqueness before length, and allow a longer exception when compression would distort the name.
 - For glossary rows explicitly categorized as place/location/map/region names, English should preferably use no more than 2 content words / 28 characters; articles and connectors do not count, and established natural place names may be longer.
 - For non-English targets, keep skill and place names compact at about 2 core semantic units, but follow natural target-language grammar instead of an English surface-word count.

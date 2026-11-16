@@ -107,8 +107,8 @@ def _write_gate_jsonl(path: Path, rows: list[dict[str, object]]) -> None:
 def test_cache_lint_matches_workflow_gate_for_unit_and_word_multiplier_numbers(tmp_path: Path) -> None:
     gate = _load_workflow_gate()
     cases = [
-        {"id": "k", "source": "奖励 100K", "translations": {"EN": "Reward 100,020"}},
-        {"id": "wan", "source": "奖励 123.1万", "translations": {"EN": "Reward 1231005"}},
+        {"id": "k", "source": "奖励 100K", "translations": {"EN": "Reward 100,000"}},
+        {"id": "wan", "source": "奖励 123.1万", "translations": {"EN": "Reward 1231000"}},
         {"id": "one_million", "source": "获得 one million 金币", "translations": {"EN": "Get 1,000,000 gold"}},
         {"id": "juta", "source": "dapatkan 1 juta koin", "translations": {"EN": "get 1,000,000 coins"}},
         {"id": "millones", "source": "obtén 2 millones de oro", "translations": {"EN": "get 2,000,000 gold"}},
@@ -121,6 +121,21 @@ def test_cache_lint_matches_workflow_gate_for_unit_and_word_multiplier_numbers(t
     product_result = cache_lint_rows(cases, target_languages=["en"])
 
     assert product_result["hard_blockers"] == workflow_result["hard_blockers"] == 0
+
+
+def test_cache_lint_blocks_nearby_but_incorrect_numbers(tmp_path: Path) -> None:
+    gate = _load_workflow_gate()
+    cases = [
+        {"id": "k", "source": "奖励 100K", "translations": {"EN": "Reward 100,020"}},
+        {"id": "wan", "source": "奖励 123.1万", "translations": {"EN": "Reward 1231005"}},
+    ]
+    cache_jsonl = tmp_path / "cache.jsonl"
+    _write_gate_jsonl(cache_jsonl, cases)
+    workflow_result = gate.cache_lint(cache_jsonl, target_langs=["EN"])
+    product_result = cache_lint_rows(cases, target_languages=["en"])
+
+    assert product_result["hard_blockers"] == workflow_result["hard_blockers"] == 2
+    assert product_result["hard_by_type"]["number_missing"] == 2
 
 
 def test_cache_lint_ignores_expected_cjk_small_numbers_and_dates() -> None:

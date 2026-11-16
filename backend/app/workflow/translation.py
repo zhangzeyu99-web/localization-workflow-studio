@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,13 +21,14 @@ from ..translation_batches import (
 from .announcement_shared import ANNOUNCEMENT_STEP
 from .announcement_segments import _is_quick_text_path
 from .common import run_dir
-from .asset_import_export import archive_translation_artifact
+from .asset_import_export import archive_translation_artifact, _read_translation_rows
 from .jsonl_helpers import read_jsonl, write_jsonl
 from .large_text import (
     build_large_text_preflight,
     build_translation_cache_rows,
     cache_lint_rows,
     normalize_large_text_mode,
+    readback_gate_files,
     render_large_text_retro,
 )
 from .translation_orchestrator import (
@@ -217,6 +220,63 @@ def _pause_for_unconfirmed_terms(run_id: str, metadata: dict[str, Any], term_aud
     return {"run": db.get_run(run_id), "artifacts": [], "quality": None}
 
 
+def _completed_workbook_translation(run: dict[str, Any], input_artifact: dict[str, Any], language: str) -> dict[str, Any] | None:
+    """Read back an unchanged successful run; never apply over its existing output."""
+    if run.get("status") != "passed" or is_quick_task_run(run):
+        return None
+    metadata = run.get("metadata", {})
+    try:
+        work_dir = run_dir(run["id"]) / "translation"
+        manifest = json.loads((work_dir / "translation_manifest.json").read_text(encoding="utf-8"))
+        inputs = metadata["input_artifacts"]
+        if (inputs["source_workbook"] != input_artifact["id"]
+                or manifest["language"] != workflow_language_code(language)
+                or Path(manifest["input_path"]).resolve() != Path(input_artifact["path"]).resolve()):
+            raise ValueError("input/language binding changed")
+        # Validate the existing harness protocol; do not create a new checksum record.
+        with Path(input_artifact["path"]).open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != manifest["input_sha256"]:
+                raise ValueError("input workbook changed")
+        batch_manifest = json.loads((work_dir / "batch_manifest.json").read_text(encoding="utf-8"))
+        if batch_manifest["language"] != language or not batch_manifest["batches"]:
+            raise ValueError("batch language/coverage changed")
+        cached = []
+        for batch in batch_manifest["batches"]:
+            if batch["status"] != "passed":
+                raise ValueError("batch no longer passed")
+            cached.extend(read_jsonl(Path(batch["response_path"])))
+        response = read_jsonl(work_dir / "translation_response.jsonl")
+        pairs = lambda rows: [(str(row["id"]), row["translation"]) for row in rows]
+        if (pairs(response) != pairs(cached)
+                or [str(row["id"]) for row in response] != [str(value) for value in manifest["row_ids"]]):
+            raise ValueError("saved translation response changed")
+        final = db.get_artifact(inputs["qa_final_workbook"])
+        final_path = Path(final["path"])
+        entries = metadata["translation_archive"]["entries"]
+        if (final["run_id"] != run["id"] or final["metadata"].get("language") != language
+                or not entries or not metadata["quality_summary"].get("passed")
+                or any(row["source_artifact_id"] != final["id"] for row in entries)):
+            raise ValueError("successful output binding is incomplete")
+        stat = final_path.stat()
+        if stat.st_size != final["size"] or stat.st_mtime > datetime.fromisoformat(final["created_at"]).timestamp():
+            raise ValueError("completed workbook changed after registration")
+        current = _read_translation_rows(final_path, language=language)
+        fields = ("entry_key", "source", "target", "language", "sheet", "row_number")
+        records = lambda rows: sorted(tuple(str(row.get(field, "")) for field in fields) for row in rows)
+        if records(current) != records(entries):
+            raise ValueError("completed workbook differs from its successful archive")
+        if not readback_gate_files([final_path], target_languages=[language])["readback_verified"]:
+            raise ValueError("completed workbook readback failed")
+    except (KeyError, ValueError, OSError, TypeError) as exc:
+        raise UserFacingWorkflowError(f"已完成任务的输入、响应或成品验证未通过，未覆盖或重译；请检查后创建修复任务。{exc}") from exc
+    db.add_event(run["id"], "resume: verified completed workbook; reused without translation or overwrite")
+    return {
+        "run": run, "artifacts": db.list_artifacts(run_id=run["id"]),
+        "quality": metadata.get("quality"), "project_harness_quality": metadata.get("project_harness_quality"),
+        "quality_summary": metadata["quality_summary"],
+    }
+
+
 async def translate_run(run_id: str, request: Any, cancel_event: Any | None = None) -> dict[str, Any]:
     run = db.get_run(run_id)
     ensure_task_run_open(run)
@@ -225,6 +285,12 @@ async def translate_run(run_id: str, request: Any, cancel_event: Any | None = No
     project = db.get_project(run["project_id"])
     metadata = run.get("metadata", {})
     input_artifact = db.get_artifact(metadata["input_artifact_id"])
+    completed = _completed_workbook_translation(run, input_artifact, language)
+    if completed is not None:
+        return completed
+    raw_output = run_dir(run_id) / "translation" / f"{Path(input_artifact['path']).stem}_最终版.xlsx"
+    if not is_quick_task_run(run) and raw_output.exists():
+        raise UserFacingWorkflowError("此任务已生成翻译文件但尚未验收完成，未覆盖或重译；请基于现有文件创建 QA 或修复任务。")
     if request.provider and str(request.provider).strip() == TEST_FAKE_PROVIDER and not test_provider_enabled():
         reason = "测试 provider 未启用；正式任务请使用已配置的 GPT / Claude API。"
         db.merge_run_metadata(run_id, {"reason": reason})

@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import shutil
+import tempfile
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,7 @@ from openpyxl import load_workbook
 from process_language import _load_term_base
 from utils.excel_reader import get_text_pairs, read_language_file, resolve_language_index
 from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES, normalize_language_code
+from utils.localization_quality_policy import QUALITY_POLICY_VERSION, localization_quality_policy, requires_name_semantic_check
 from utils.name_policy import build_name_policy, resolve_name_type
 from utils.source_reference import (
     collect_english_references,
@@ -148,6 +150,7 @@ def prepare_translation_harness(
         lang,
         style_hint=style_hint,
         source_mode=source_mode,
+        term_lookup=term_lookup if term_base_path else None,
     )
 
     target_status = analyze_target_column(pairs, lang=lang)
@@ -190,6 +193,8 @@ def prepare_translation_harness(
                 "name_type": name_type,
                 "name_policy": name_policy,
                 "style_hint": style_hint,
+                "language_quality_policy": localization_quality_policy(lang),
+                "language_quality_policy_version": QUALITY_POLICY_VERSION,
                 "cache_hit": bool(cached_translation),
                 "cached_translation": cached_translation,
             }
@@ -259,18 +264,36 @@ def apply_translation_response(
 
     workpack_path = manifest_path.parent / "translation_workpack.jsonl"
     workpack = _read_jsonl(workpack_path)
+    if not workpack or [row.get('id') for row in workpack] != manifest.get('row_ids'):
+        raise ValueError('workpack coverage differs from manifest')
+    source_frame, source_columns = read_language_file(str(input_path))
+    source_pairs = get_text_pairs(source_frame, source_columns, lang_index=int(manifest.get('lang_index', 0)))
+    bound_rows = [(_coerce_row_id(pair['id']), str(pair['original'])) for _, pair in source_pairs.iterrows()
+                  if _coerce_row_id(pair['id']) is not None]
+    if [(row.get('id'), row.get('source')) for row in workpack] != bound_rows:
+        raise ValueError('workpack source/ID binding differs from input workbook')
+    for row in workpack:
+        source = row['source']
+        if (row.get('source_cn', source) != source or row.get('placeholders') != extract_vars(source)
+                or row.get('tags') != _extract_tags(source) or row.get('newline_shape') != _newline_shape(source)):
+            raise ValueError('workpack format contract differs from input workbook')
     expected_ids = [_coerce_row_id(row["id"]) for row in workpack]
     responses = parse_translation_response(response_path)
     _validate_response_ids(expected_ids, responses)
     _validate_response_surface(workpack, responses)
 
     final_path = output_dir / f"{input_path.stem}_\u6700\u7ec8\u7248.xlsx"
-    shutil.copy2(input_path, final_path)
-    _write_translations_to_workbook(
-        workbook_path=final_path,
-        responses=responses,
-        lang_index=int(manifest.get("lang_index", 0)),
-    )
+    if final_path.exists():
+        raise FileExistsError(f'output already exists: {final_path}')
+    with tempfile.TemporaryDirectory(prefix='.translation-stage-', dir=output_dir) as directory:
+        staged = Path(directory) / final_path.name
+        shutil.copy2(input_path, staged)
+        _write_translations_to_workbook(
+            workbook_path=staged,
+            responses=responses,
+            lang_index=int(manifest.get("lang_index", 0)),
+        )
+        staged.rename(final_path)
 
     style_profile = manifest.get("style_profile", {})
     style_hint = ""
@@ -353,16 +376,19 @@ def classify_text(source: str, current_target: str = "") -> str:
 def parse_translation_response(response_path: str | Path) -> dict[RowId, str]:
     responses: dict[RowId, str] = {}
     duplicate_ids: set[RowId] = set()
-    for raw_line in Path(response_path).read_text(encoding="utf-8").splitlines():
+    for raw_line in Path(response_path).read_text(encoding="utf-8").split('\n'):
         line = raw_line.strip().lstrip("\ufeff")
         if not line:
             continue
         row_id: RowId | None
         translation: str
         try:
-            item = json.loads(line)
+            from utils.structured_text_template import _strict_json_loads
+            item = _strict_json_loads(line)
             row_id = _coerce_row_id(item["id"])
-            translation = str(item["translation"])
+            translation = item["translation"]
+            if not isinstance(translation, str):
+                raise ValueError('translation response values must be strings')
         except json.JSONDecodeError:
             match = re.match(r"^(\d+)\s*\|\s*(.+)$", line)
             if not match:
@@ -509,6 +535,9 @@ def _validate_response_surface(workpack: list[dict[str, Any]], responses: dict[R
         if row_id is None:
             raise ValueError(f"invalid workpack ID: {row.get('id')}")
         translation = responses[row_id]
+        from utils.xlsx_translation_writeback import cell_text_issues
+        if storage := cell_text_issues(translation):
+            raise ValueError(f'invalid target for ID {row_id}: {storage}')
         if not translation.strip():
             raise ValueError(f"empty translation for ID {row_id}")
         expected_vars = Counter(row.get("placeholders", []))
@@ -522,6 +551,15 @@ def _validate_response_surface(workpack: list[dict[str, Any]], responses: dict[R
         expected_newlines = row.get("newline_shape", {})
         if _newline_shape(translation) != expected_newlines:
             raise ValueError(f"newline mismatch for ID {row_id}")
+        from utils.large_text_multilingual_gate import pair_integrity_issues
+        from utils.structured_text_template import JSON_HARD_ISSUES
+        format_types = JSON_HARD_ISSUES | {'markup_binding_mismatch', 'newline_mismatch',
+                                          'protected_token_missing', 'protected_token_extra'}
+        source = str(row.get('source_cn', row.get('source', '')))
+        failures = [(kind, detail) for kind, detail in pair_integrity_issues({'cn': source}, '', translation)
+                    if kind in format_types]
+        if failures:
+            raise ValueError(f'format integrity failed for ID {row_id}: {failures}')
 
 
 def _write_translations_to_workbook(workbook_path: Path, responses: dict[RowId, str], lang_index: int) -> None:
@@ -534,12 +572,35 @@ def _write_translations_to_workbook(workbook_path: Path, responses: dict[RowId, 
     headers = [ws.cell(1, col).value for col in range(1, ws.max_column + 1)]
     id_col = headers.index(id_col_name) + 1
     trans_col = headers.index(trans_col_name) + 1
-    for row_idx in range(2, ws.max_row + 1):
-        row_id = _coerce_row_id(ws.cell(row_idx, id_col).value)
-        if row_id in responses:
-            ws.cell(row_idx, trans_col).value = responses[row_id]
-    wb.save(workbook_path)
-    wb.close()
+    changed = []
+    matched = set()
+    try:
+        for row_idx in range(2, ws.max_row + 1):
+            row_id = _coerce_row_id(ws.cell(row_idx, id_col).value)
+            if row_id in responses:
+                if row_id in matched:
+                    raise ValueError(f'duplicate target row ID: {row_id}')
+                matched.add(row_id)
+                from utils.xlsx_translation_writeback import cell_text_issues
+                if storage := cell_text_issues(responses[row_id]):
+                    raise ValueError(f'invalid target for ID {row_id}: {storage}')
+                cell = ws.cell(row_idx, trans_col)
+                cell.value = responses[row_id]
+                cell.data_type = 's'
+                changed.append((row_idx, responses[row_id]))
+        if matched != set(responses):
+            raise ValueError('response IDs were not all written to the workbook')
+        wb.save(workbook_path)
+    finally:
+        wb.close()
+    readback = load_workbook(workbook_path)
+    try:
+        for row_idx, expected in changed:
+            cell = readback.worksheets[0].cell(row_idx, trans_col)
+            if cell.value != expected or cell.data_type != 's':
+                raise ValueError(f'target readback mismatch at row {row_idx}')
+    finally:
+        readback.close()
 
 
 def _load_translation_cache(
@@ -547,6 +608,7 @@ def _load_translation_cache(
     lang: str,
     style_hint: str = "",
     source_mode: str = "cn",
+    term_lookup: dict[str, dict] | None = None,
 ) -> dict[tuple[str, str, str], str]:
     cache_path = project_dir / ".translation_cache" / f"{lang}.jsonl"
     if not cache_path.exists():
@@ -562,6 +624,13 @@ def _load_translation_cache(
         if cached_source_mode != requested_source_mode:
             continue
         source = str(row.get("source", ""))
+        exact_term = (term_lookup or {}).get(source.strip(), {})
+        exact_hits = [{'source': source, 'category': exact_term.get('category', '')}] if isinstance(exact_term, dict) else []
+        is_name = requires_name_semantic_check({**row, 'cn': source, 'term_hits': exact_hits})
+        if is_name and row.get('language_quality_policy_version') != QUALITY_POLICY_VERSION:
+            continue
+        if is_name and term_lookup is not None and row.get('term_hits') != _term_hits(source, term_lookup):
+            continue
         reference_en = str(row.get("reference_en", ""))
         reference_en_status = str(row.get("reference_en_status", "not_requested"))
         translation = str(row.get("translation", ""))
@@ -605,11 +674,13 @@ def _update_translation_cache(
             "source": source,
             "translation": responses[row_id],
             "text_type": row.get("text_type", ""),
+            "term_hits": row.get("term_hits") or [],
             "lang": lang,
             "style_hint": style_hint,
             "source_mode": source_mode,
             "reference_en": reference_en,
             "reference_en_status": reference_en_status,
+            "language_quality_policy_version": QUALITY_POLICY_VERSION,
         }
     _write_jsonl(cache_path, [row for _, row in sorted(current.items())])
     return cache_path
@@ -666,6 +737,6 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
         return []
     return [
         json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
+        for line in path.read_text(encoding="utf-8").split('\n')
         if line.strip()
     ]

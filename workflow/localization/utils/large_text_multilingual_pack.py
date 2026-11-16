@@ -10,9 +10,11 @@ from typing import Any, Iterable
 
 from openpyxl import load_workbook
 
-from utils.language_config import SOURCE_HEADERS, normalize_language_code, target_header_candidates
+from utils.language_config import SOURCE_HEADERS, normalize_language_code, target_header_candidates, variant_header_candidates
 from utils.large_text_multilingual_gate import protected_tokens
-from utils.quality_harness_terms import name_category_from_note
+from utils.quality_harness_terms import (
+    CHARACTER_NAME_CATEGORIES, _split_term_variants, name_category_from_note, term_enforcement_kind,
+)
 from utils.source_reference import (
     EnglishReferenceStatus,
     classify_english_reference,
@@ -21,30 +23,7 @@ from utils.source_reference import (
 
 
 TERM_CATEGORY_HEADERS = {"分类", "类别", "术语分类", "category", "type"}
-STRICT_TERM_CATEGORIES = {
-    "主角",
-    "角色",
-    "角色名",
-    "人名",
-    "人物",
-    "人物名",
-    "英雄名",
-    "怪物名",
-    "boss",
-    "npc",
-    "character",
-    "character name",
-    "person",
-    "person name",
-    "name",
-}
-
-# 这些称谓可作为角色显示名，但正文中允许大小写、格和亲属称呼的自然变化。
-KINSHIP_TERMS = {
-    "grandma", "grandpa", "grandmother", "grandfather", "mother", "father",
-    "mom", "dad", "aunt", "uncle",
-}
-GENERIC_CHARACTER_CATEGORIES = {"角色", "人物", "character", "person"}
+STRICT_TERM_CATEGORIES = CHARACTER_NAME_CATEGORIES
 
 
 @dataclass(frozen=True)
@@ -138,6 +117,8 @@ def _load_terms(path: Path | None, target_langs: list[str]) -> list[dict[str, An
                 )
             except ValueError:
                 continue
+            variant_columns = {lang: _find_header(headers, variant_header_candidates(lang))
+                               for lang in language_columns}
             terms: dict[str, dict[str, Any]] = {}
             for values in iterator:
                 source = values[source_col] if source_col < len(values) else None
@@ -153,20 +134,25 @@ def _load_terms(path: Path | None, target_langs: list[str]) -> list[dict[str, An
                         if category_col is not None
                         else ""
                     )
-                    strict = _is_strict_term_category(category)
                     if category_col is None and note_col is not None and note_col < len(values):
                         category = name_category_from_note(values[note_col])
-                        strict = _is_strict_term_category(category)
                     reference_en = str((values[english_col] if english_col is not None and english_col < len(values) else "") or "").strip()
-                    if category.casefold() in GENERIC_CHARACTER_CATEGORIES and reference_en.casefold() in KINSHIP_TERMS:
-                        strict = False
+                    kinds = {term_enforcement_kind(str(source), target, category, reference_en=reference_en)
+                             for target in translations.values()}
+                    strict = 'person' in kinds
                     terms[str(source).strip()] = {
                         "translations": translations,
                         "category": category,
-                        "required": strict,
+                        "required": bool(kinds & {'person', 'strong'}),
                         "strict": strict,
                         "reference_en": reference_en,
+                        "enforcement": "shared",
                     }
+                    variants = {lang: _split_term_variants(values[column])
+                                for lang, column in variant_columns.items()
+                                if column is not None and column < len(values) and values[column]}
+                    if variants:
+                        terms[str(source).strip()]['accepted_variants'] = variants
             return [
                 {"source": source, **metadata}
                 for source, metadata in sorted(terms.items(), key=lambda item: len(item[0]), reverse=True)
@@ -205,10 +191,10 @@ def _load_history(history_dirs: list[Path], target_langs: list[str]) -> dict[str
                         if source in (None, ""):
                             continue
                         translations = {
-                            lang: str((values[column] if column < len(values) else "") or "").strip()
+                            lang: str((values[column] if column < len(values) else "") or "")
                             for lang, column in language_columns.items()
                         }
-                        if not all(translations.values()):
+                        if not all(value.strip() for value in translations.values()):
                             continue
                         source_text = str(source)
                         if source_text in memory and memory[source_text] != translations:
@@ -248,6 +234,10 @@ def _term_hits(text: str, terms: list[dict[str, Any]], limit: int = 12, *, sourc
     return hits
 
 
+def load_style_hint(path: Path | None) -> str:
+    return Path(path).read_text(encoding="utf-8-sig").strip() if path is not None else ""
+
+
 def prepare_pack(
     *,
     inputs: list[Path],
@@ -256,10 +246,14 @@ def prepare_pack(
     target_langs: list[str],
     work_dir: Path,
     source_mode: str = "cn",
+    task_mode: str = "translate",
+    style_hint: str = "",
 ) -> PackArtifacts:
     started = time.perf_counter()
     target_langs = [str(lang).upper() for lang in target_langs]
     source_mode = normalize_source_mode(source_mode)
+    if task_mode not in {"translate", "review"}:
+        raise ValueError("task_mode must be translate or review")
     if source_mode != "cn" and "EN" in target_langs:
         raise ValueError("source_mode cn+en/en requires EN to be a reference, not a target language")
     terms = _load_terms(term_base, target_langs)
@@ -282,6 +276,7 @@ def prepare_pack(
                 headers = _normalize_headers(first)
                 id_col = _find_header(headers, {"id", "key", "索引id"})
                 source_col = _find_header(headers, {header.lower() for header in SOURCE_HEADERS})
+                text_type_col = _find_header(headers, {"文本类型", "文案类型", "text_type", "texttype"})
                 if source_col is None:
                     continue
                 english_col = _find_header(headers, target_header_candidates("en"))
@@ -301,17 +296,28 @@ def prepare_pack(
                 for row_index, values in enumerate(iterator, 2):
                     source = values[source_col] if source_col < len(values) else None
                     row_id = values[id_col] if id_col is not None and id_col < len(values) else row_index
-                    if source in (None, "") and row_id in (None, ""):
+                    if source in (None, "") and (row_id in (None, "") or task_mode == "review"):
                         continue
                     if source in (None, ""):
                         raise ValueError(f"blank source text: {input_path.name}:{sheet.title}!R{row_index}")
+                    current_translations = {}
                     for lang, column in language_columns.items():
                         target = values[column] if column < len(values) else None
-                        if target not in (None, ""):
+                        if task_mode == "review":
+                            current_translations[lang] = str(target or "")
+                        elif target not in (None, ""):
                             raise ValueError(
                                 f"target column is not empty: {input_path.name}:{sheet.title}!R{row_index}:{lang}"
                             )
                     source_text = str(source)
+                    text_type = str(values[text_type_col] or "").strip() if text_type_col is not None and text_type_col < len(values) else ""
+                    row_context = context
+                    if style_hint or text_type:
+                        row_context = {"type": context}
+                        if style_hint:
+                            row_context["project_style"] = style_hint
+                        if text_type:
+                            row_context["text_type"] = text_type
                     if source_mode == "cn":
                         reference_en = ""
                         reference_status = "not_requested"
@@ -346,7 +352,7 @@ def prepare_pack(
                         "source_file": input_path.name,
                         "sheet": sheet.title,
                         "row": row_index,
-                        "context": context,
+                        "context": row_context,
                         "cn": source_text,
                         "translation_source": translation_source,
                         "source_mode": source_mode,
@@ -354,8 +360,8 @@ def prepare_pack(
                         "reference_en_status": reference_status,
                         "tokens": protected_tokens({"cn": source_text}),
                         "term_hits": _term_hits(source_text, terms, source_en=translation_source if source_mode == "en" else None),
-                        "seed_origin": seed_origin,
-                        "translations": {},
+                        "seed_origin": "existing" if task_mode == "review" else seed_origin,
+                        "translations": current_translations,
                     }
                     rows.append(row)
         finally:
@@ -412,6 +418,7 @@ def prepare_pack(
                 "source_rows_jsonl": str(source_rows_path),
                 "prepare_stats": str(stats_path),
                 "source_mode": source_mode,
+                "style_hint": style_hint,
                 "english_reference_status": (
                     EnglishReferenceStatus(
                         column=english_column_name,

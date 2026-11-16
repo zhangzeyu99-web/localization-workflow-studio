@@ -3,14 +3,117 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 
 CJK_RE = re.compile(r"[\u3400-\u9fff]")
 TECHNICAL_START_RE = re.compile(r"<(?=@\d+>|/?[A-Za-z])")
 JSON_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+JSON_HARD_ISSUES = frozenset({
+    "source_json_invalid", "target_json_invalid", "json_structure_mismatch",
+    "json_value_changed", "json_string_missing", "json_token_mismatch",
+})
+
+
+def _looks_like_json_container(text: str) -> bool:
+    # Do not classify [领取], [VIP], {count}, BBCode or mathematical ranges
+    # as broken JSON just because their first character is a bracket.
+    return bool(re.match(r'^\s*(?:(?:\[\s*)+(?:"|\{\s*"|\])|\{\s*["}])', text))
+
+
+def _strict_json_loads(text: str, *, exact_numbers: bool = False) -> object:
+    def constant(value: str) -> None:
+        raise ValueError(f"non-standard JSON constant: {value}")
+
+    def object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON object key: {key!r}")
+            result[key] = value
+        return result
+
+    options: dict[str, Any] = {"parse_constant": constant, "object_pairs_hook": object_pairs}
+    if exact_numbers:
+        options.update(parse_int=Decimal, parse_float=Decimal)
+    return json.loads(text, **options)
+
+
+def _fixed_json_string(value: str, parts: list[TemplatePart], chinese_slots: bool) -> bool:
+    return (chinese_slots and not CJK_RE.search(value)) or not value or bool(
+        re.match(r'^(?:https?://|mailto:|#[0-9a-fA-F]{3,8}$)', value, re.IGNORECASE)
+    ) or (any(part.kind == "code" for part in parts)
+          and not "".join(part.value for part in parts if part.kind == "text").strip())
+
+
+def json_structure_issues(source: str, target: str) -> list[tuple[str, str]]:
+    """Validate complete JSON and immutable data at each source-owned path.
+
+    Valid source containers opt into the contract. Clearly broken JSON source
+    is reported separately; ordinary bracketed prose keeps its existing route.
+    No repair, prefix extraction or target reserialization is performed here.
+    """
+    source, target = str(source or ""), str(target or "")
+    if not source.lstrip().startswith(("[", "{")):
+        return []
+    try:
+        left = _strict_json_loads(source, exact_numbers=True)
+    except ValueError as exc:
+        return [("source_json_invalid", str(exc))] if _looks_like_json_container(source) else []
+    if not isinstance(left, (list, dict)):
+        return []
+    try:
+        right = _strict_json_loads(target, exact_numbers=True)
+    except ValueError as exc:
+        return [("target_json_invalid", str(exc))]
+
+    def has_translatable_value(value: object) -> bool:
+        if isinstance(value, str):
+            return bool(CJK_RE.search(value))
+        if isinstance(value, dict):
+            return any(has_translatable_value(item) for item in value.values())
+        return isinstance(value, list) and any(has_translatable_value(item) for item in value)
+
+    chinese_slots = has_translatable_value(left)
+    issues: list[tuple[str, str]] = []
+
+    def compare(a: object, b: object, path: str) -> None:
+        if type(a) is not type(b):
+            issues.append(("json_structure_mismatch", f"{path}: JSON value type changed"))
+            return
+        if isinstance(a, dict):
+            if set(a) != set(b):
+                issues.append(("json_structure_mismatch", f"{path}: JSON object keys changed"))
+                return
+            for key in a:
+                compare(a[key], b[key], f"{path}[{key!r}]")
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                issues.append(("json_structure_mismatch", f"{path}: JSON array length changed"))
+                return
+            for index, (av, bv) in enumerate(zip(a, b, strict=True)):
+                compare(av, bv, f"{path}[{index}]")
+        elif isinstance(a, str):
+            try:
+                source_parts, target_parts = tokenize_template(a), tokenize_template(b)
+            except ValueError as exc:
+                issues.append(("json_token_mismatch", f"{path}: {exc}"))
+                return
+            if _json_token_binding(source_parts) != _json_token_binding(target_parts):
+                issues.append(("json_token_mismatch", f"{path}: technical tags or placeholder binding changed"))
+            if _fixed_json_string(a, source_parts, chinese_slots) and a != b:
+                issues.append(("json_value_changed", f"{path}: fixed JSON string changed"))
+            elif a.strip() and not b.strip():
+                issues.append(("json_string_missing", f"{path}: nonempty JSON text became blank"))
+        elif a != b:
+            issues.append(("json_value_changed", f"{path}: fixed JSON value changed"))
+
+    compare(left, right, "$")
+    return list(dict.fromkeys(issues))
 
 
 @dataclass(frozen=True)
@@ -90,6 +193,43 @@ def technical_tokens(text: str) -> list[str]:
     return [part.value for part in tokenize_template(text) if part.kind == "code"]
 
 
+def _json_token_binding(parts: list[TemplatePart]) -> tuple[list[str], Counter]:
+    """Keep markup exact without mistaking natural variable order for damage.
+
+    Independent indexed variables may move within the same formatting scope,
+    but not into another color/tag instance or another JSON string path.
+    Template rendering itself still requires the exact source token sequence.
+    """
+    markup: list[str] = []
+    bindings: Counter = Counter()
+    stack: list[tuple[str, int]] = []
+    void_tags = {"br", "hr", "img", "input", "meta", "link", "wbr"}
+    for part in parts:
+        if part.kind != "code":
+            continue
+        token = part.value
+        if re.fullmatch(r"<@\d+>", token):
+            bindings[(tuple(index for _, index in stack), token)] += 1
+            continue
+        markup.append(token)
+        tag = re.match(r"<(/?)([A-Za-z][\w:-]*)", token)
+        if not tag:
+            continue
+        closing, name = tag.groups()
+        name = name.lower()
+        if closing:
+            # Existing runtime color alias: recognize the scope, never rewrite it.
+            if name == "c" and not any(open_name == "c" for open_name, _ in stack):
+                name = "color"
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index][0] == name:
+                    del stack[index:]
+                    break
+        elif name not in void_tags and not token.rstrip().endswith("/>"):
+            stack.append((name, len(markup)))
+    return markup, bindings
+
+
 def _shape(value: object) -> object:
     if isinstance(value, list):
         return [_shape(item) for item in value]
@@ -104,8 +244,10 @@ def parse_template(text: str) -> ParsedTemplate:
     stripped = text.strip()
     if stripped.startswith(("[", "{")):
         try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
+            parsed = _strict_json_loads(text)
+        except ValueError as exc:
+            if _looks_like_json_container(text):
+                raise ValueError(f"invalid source JSON: {exc}") from exc
             parsed = None
         if isinstance(parsed, (list, dict)):
             root = parsed
@@ -130,6 +272,24 @@ def parse_template(text: str) -> ParsedTemplate:
 
 def _plain_context(parts: list[TemplatePart]) -> str:
     return "".join(part.value for part in parts if part.kind == "text").strip()
+
+
+def json_punctuation_surface(source: str, target: str) -> str:
+    """Check readable target leaves only after the complete JSON contract passes."""
+    if not source.lstrip().startswith(("[", "{")) or json_structure_issues(source, target):
+        return target
+    try:
+        left, right = parse_template(source), parse_template(target)
+    except ValueError:
+        return target
+    if not left.is_json or not right.is_json:
+        return target
+    chinese_slots = any(CJK_RE.search(part.value) for parts in left.leaves.values() for part in parts)
+    return '\n'.join(
+        ''.join(part.value for part in right.leaves[path] if part.kind == 'text')
+        for path, parts in left.leaves.items()
+        if not _fixed_json_string(''.join(part.value for part in parts), parts, chinese_slots)
+    )
 
 
 def translation_slots(template: ParsedTemplate) -> list[TranslationSlot]:
@@ -221,6 +381,9 @@ def render_template(
         root = _assign(root, path, rendered)
     if template.is_json:
         result = _render_json_original(template, rendered_leaves)
+        integrity = json_structure_issues(template.original_text, result)
+        if integrity:
+            raise ValueError(f"rebuilt JSON integrity failed: {integrity}")
         parsed_result = json.loads(result)
         if _shape(parsed_result) != _shape(template.root):
             raise ValueError("rebuilt JSON shape differs from source")
@@ -231,19 +394,50 @@ def render_template(
     return result
 
 
+def _validate_slot_values(slots: list[TranslationSlot] | list[ReviewSlot], values: dict[str, str]) -> None:
+    keys = {slot.slot_key for slot in slots}
+    if len(keys) != len(slots) or set(values) != keys:
+        raise ValueError('template slot keys missing, duplicate or unexpected')
+    if any(not isinstance(value, str) or not value.strip() for value in values.values()):
+        raise ValueError('template slot translation must be nonblank text')
+
+
 def render_translations(
     template: ParsedTemplate,
     slots: list[TranslationSlot],
     values: dict[str, str],
+    *, lang: str | None = None,
 ) -> str:
+    from utils.punctuation_policy import repair_punctuation
+    _validate_slot_values(slots, values)
+
+    def fixed_text(value: str) -> str:
+        if not lang:
+            return value
+        # Source-owned brace variants are runtime literals, not punctuation fixes.
+        chunks = re.split(r'([{｛][^{}｛｝\r\n]*[}｝])', value)
+        return ''.join(chunk if index % 2 else repair_punctuation(chunk, lang)
+                       for index, chunk in enumerate(chunks))
+
     replacements = {
-        (slot.path, slot.part_index): slot.prefix + values[slot.slot_key].strip() + slot.suffix
+        (slot.path, slot.part_index): fixed_text(slot.prefix) + values[slot.slot_key] + fixed_text(slot.suffix)
         for slot in slots
     }
+    if lang:
+        for path, parts in template.leaves.items():
+            # Non-Chinese JSON leaves are fixed data, not punctuation repair slots.
+            if template.is_json and not any(CJK_RE.search(part.value) for part in parts):
+                continue
+            for index, part in enumerate(parts):
+                if part.kind == 'text' and (path, index) not in replacements:
+                    replacements[(path, index)] = fixed_text(part.value)
     return render_template(template, replacements)
 
 
 def aligned_review_slots(source_text: str, target_text: str) -> tuple[ParsedTemplate, list[ReviewSlot]]:
+    integrity = json_structure_issues(source_text, target_text)
+    if integrity:
+        raise ValueError(f"source/target JSON integrity failed: {integrity}")
     source = parse_template(source_text)
     target = parse_template(target_text)
     if source.is_json != target.is_json or _shape(source.root) != _shape(target.root):
@@ -293,8 +487,9 @@ def render_reviewed_target(
     slots: list[ReviewSlot],
     values: dict[str, str],
 ) -> str:
+    _validate_slot_values(slots, values)
     replacements = {
-        (slot.path, slot.part_index): slot.target_prefix + values[slot.slot_key].strip() + slot.target_suffix
+        (slot.path, slot.part_index): slot.target_prefix + values[slot.slot_key] + slot.target_suffix
         for slot in slots
     }
     return render_template(target_template, replacements)
@@ -308,3 +503,30 @@ def should_use_template(row: dict[str, Any]) -> bool:
         return False
     parsed = parse_template(source)
     return parsed.is_json or len(technical_tokens(source)) >= 3
+
+
+def source_template_diagnostics(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Expose ambiguous source syntax before requests, without guessing its meaning."""
+    findings = []
+    for row in rows:
+        source = str(row.get('translation_source') or row.get('cn') or '')
+        key = str(row.get('key', ''))
+        try:
+            template = parse_template(source)
+            slots = translation_slots(template)
+            reconstructed = render_translations(template, slots, {slot.slot_key: slot.source for slot in slots})
+            if reconstructed != source:
+                raise ValueError('source template roundtrip changed text')
+        except ValueError as exc:
+            findings.append({'key': key, 'type': 'source_template_invalid', 'detail': str(exc)})
+            continue
+        readable_leaves = [''.join(part.value for part in parts) for parts in template.leaves.values()]
+        for token in (token for leaf in readable_leaves
+                      for token in re.findall(r'[{｛][^{}｛｝\r\n]*[}｝]', leaf)):
+            if CJK_RE.search(token):
+                findings.append({'key': key, 'type': 'ambiguous_natural_brace',
+                                 'detail': token, 'action': 'bind an explicit text-or-variable decision before bulk work'})
+            elif token.startswith('｛') or token.endswith('｝'):
+                findings.append({'key': key, 'type': 'source_token_variant',
+                                 'detail': token, 'action': 'preserve source literal; require exact scoped QA evidence'})
+    return findings

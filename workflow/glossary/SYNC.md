@@ -15,9 +15,9 @@
 python scripts/sync_workflow_sources.py glossary
 ```
 
-3. 脚本会自动做镜像复制 + 逐文件哈希读回校验（失败即非零退出）。
-4. 同步后在本目录跑读回测试：`python -m pytest workflow/glossary/tests -q`。
-5. 同步范围：源仓库全部内容，除仓库管理文件（`.git/`、`.github/`、`.gitignore`）、缓存（`__pycache__/`、`.pytest_cache/`）、过程目录（`tmp/`、`output/`）和本文件（`SYNC.md` 保留在 studio 侧）。
+3. 脚本复制后直接读回本次更新的文件（失败即非零退出）；不计算额外文件或目录哈希。
+4. 上游测试在维护源验证；同步后仅运行受影响的 Studio 集成用例，不以本目录镜像测试作为后续同步门禁。本次只修订规范，不改变既有术语运行时与测试发布状态。
+5. 同步范围以 `scripts/sync_workflow_sources.py` 的 `TARGETS` 为准，排除上游 `tests/`、仓库管理文件、缓存和过程目录；`SYNC.md` 在 Studio 侧维护。本次不删除既有术语镜像测试，也不新增测试镜像。
 
 ## 当前同步基线
 

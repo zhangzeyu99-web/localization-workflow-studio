@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -32,8 +32,8 @@ def read_json(path: Path) -> dict[str, Any]:
 
 
 def write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    from utils.relay_runtime import atomic_json
+    atomic_json(path, payload)
 
 
 def _flatten_settings(data: dict[str, Any]) -> dict[str, Any]:
@@ -92,10 +92,11 @@ def build_api_strategy(relay: dict[str, Any], preflight_result: dict[str, Any]) 
             "long_text_starts_with_main_translation": True,
         },
         "retry_policy": {
-            "max_attempts_per_batch": 3,
-            "on_provider_500": "halve_batch_then_retry",
-            "on_timeout": "halve_batch_then_retry",
-            "on_json_error": "retry_once_then_split",
+            "max_attempts_per_cell_stage": 3,
+            "on_provider_500": "shared_backoff_no_split",
+            "on_timeout": "shared_backoff_no_split",
+            "on_json_error": "bounded_retry_no_split",
+            "on_truncation": "split_with_remaining_budget",
             "cache_successful_keys": True,
         },
     }
@@ -167,7 +168,7 @@ def build_manifest(
     source_mode = normalize_source_mode(source_mode)
     detected_modes = {
         normalize_source_mode(json.loads(line).get("source_mode", "cn"))
-        for line in items_jsonl.read_text(encoding="utf-8-sig").splitlines()
+        for line in items_jsonl.read_text(encoding="utf-8-sig").split('\n')
         if line.strip()
     }
     if len(detected_modes) > 1:
@@ -194,6 +195,10 @@ def build_manifest(
         "status": "prepared",
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "reporting": {
+            "next_report_at": (datetime.now().astimezone() + timedelta(minutes=30)).isoformat(timespec="seconds"),
+            "policy": "report ETA and reason before yielding unfinished work; report again by agreed checkpoint",
+        },
         "manifest_path": str(manifest_path),
         "work_dir": str(work_dir),
         "inputs": {
@@ -272,19 +277,16 @@ def record_api_smoke(
 
 
 def workflow_status(manifest: dict[str, Any]) -> dict[str, Any]:
-    phase_status = manifest.get("phase_status") or {}
-    next_phase = "complete"
-    for phase in manifest.get("critical_path") or []:
-        if phase_status.get(phase) == "pending":
-            next_phase = phase
-            break
+    from utils.workflow_progress import delivery_status
+    delivery = delivery_status(manifest)
     return {
         "workflow": manifest.get("workflow"),
         "status": manifest.get("status"),
-        "next_phase": next_phase,
+        "next_phase": delivery['current_phase'],
         "api_model": (manifest.get("api_strategy") or {}).get("model", ""),
         "subagent_mode": (manifest.get("subagent_strategy") or {}).get("mode", "not_triggered"),
         "subagent_enabled": (manifest.get("subagent_strategy") or {}).get("enabled", False),
+        "delivery": delivery,
     }
 
 
@@ -386,6 +388,7 @@ def main(argv: list[str] | None = None) -> int:
     pack.add_argument("--target-langs", required=True)
     pack.add_argument("--work-dir", required=True, type=Path)
     pack.add_argument("--source-mode", choices=["cn", "cn+en", "en"], default="cn")
+    pack.add_argument("--style-hint-file", type=Path, help="UTF-8 project meaning, terminology and style guidance")
     pack.add_argument("--out", type=Path)
 
     prepare = sub.add_parser("prepare", help="Create workflow manifest and lightweight preflight artifacts.")
@@ -413,6 +416,22 @@ def main(argv: list[str] | None = None) -> int:
     status.add_argument("--manifest", required=True, type=Path)
     status.add_argument("--out", type=Path)
 
+    queue = sub.add_parser("queue-status", help="List independent ready tasks without launching API work.")
+    queue.add_argument("--queue", required=True, type=Path)
+    queue.add_argument("--out", type=Path)
+
+    report = sub.add_parser("record-report", help="Record an actually delivered progress report and next checkpoint.")
+    report.add_argument("--manifest", required=True, type=Path)
+    report.add_argument("--reason", required=True)
+    report.add_argument("--next-report-at", required=True)
+    report.add_argument("--out", type=Path)
+
+    resume = sub.add_parser("resume", help="Resume saved API task without resending accepted cells.")
+    resume.add_argument("--manifest", required=True, type=Path)
+    resume.add_argument("--retry-failed", action="store_true")
+    resume.add_argument("--api-concurrency", type=int, choices=range(1, 6))
+    resume.add_argument("--out", type=Path)
+
     reconcile = sub.add_parser(
         "reconcile",
         help="Close a recovered failed run from verified cache, QA, writeback, and readback artifacts.",
@@ -430,24 +449,31 @@ def main(argv: list[str] | None = None) -> int:
     run = sub.add_parser("run", help="Run extract, translate, QA, optional deep proofread, writeback, and readback.")
     run.add_argument("--input", action="append", required=True, type=Path)
     run.add_argument("--term-base", type=Path)
+    run.add_argument("--glossary-receipt", type=Path, help="Require hash-bound reviewed glossary enrichment before any API call")
     run.add_argument("--history-dir", action="append", default=[], type=Path)
     run.add_argument("--target-langs", required=True)
     run.add_argument("--task-dir", required=True, type=Path)
     run.add_argument("--relay-config", required=True, type=Path)
+    run.add_argument("--review-relay-config", type=Path)
+    run.add_argument("--audit-relay-config", type=Path)
+    run.add_argument("--task-mode", choices=["translate", "review"], default="translate")
+    run.add_argument("--api-concurrency", type=int, choices=range(1, 6), default=4)
+    run.add_argument("--retry-failed", action="store_true")
     run.add_argument("--proofread-mode", choices=["basic", "sampled", "full"], default="basic")
     run.add_argument("--delivery-dir", type=Path)
     run.add_argument("--batch-size", type=int, default=60)
     run.add_argument("--workers", type=int, default=4)
     run.add_argument("--proofread-batch-size", type=int, default=30)
-    run.add_argument("--proofread-workers", type=int, default=8)
+    run.add_argument("--proofread-workers", type=int, default=4)
     run.add_argument("--source-mode", choices=["cn", "cn+en", "en"], default="cn")
+    run.add_argument("--style-hint-file", type=Path, help="UTF-8 project meaning, terminology and style guidance")
     run.add_argument("--out", type=Path)
 
     args = parser.parse_args(argv)
     if args.command == "prepare-pack":
         from dataclasses import asdict
 
-        from utils.large_text_multilingual_pack import prepare_pack
+        from utils.large_text_multilingual_pack import load_style_hint, prepare_pack
 
         result = prepare_pack(
             inputs=args.input,
@@ -456,6 +482,7 @@ def main(argv: list[str] | None = None) -> int:
             target_langs=parse_langs(args.target_langs),
             work_dir=args.work_dir,
             source_mode=args.source_mode,
+            style_hint=load_style_hint(args.style_hint_file),
         )
         payload = asdict(result)
         write_or_print({key: str(value) if isinstance(value, Path) else value for key, value in payload.items()}, args.out)
@@ -488,7 +515,33 @@ def main(argv: list[str] | None = None) -> int:
         write_or_print(payload, args.out)
         return 0 if manifest["status"] == "api_smoke_passed" else 1
     if args.command == "status":
-        write_or_print(workflow_status(load_manifest(args.manifest)), args.out)
+        payload = workflow_status(load_manifest(args.manifest))
+        progress = args.manifest.parent / 'relay_progress.json'
+        if progress.exists():
+            payload['relay'] = read_json(progress)
+        write_or_print(payload, args.out)
+        return 0
+    if args.command == "queue-status":
+        from utils.workflow_progress import queue_status
+        write_or_print(queue_status(read_json(args.queue)), args.out)
+        return 0
+    if args.command == "record-report":
+        deadline = datetime.fromisoformat(args.next_report_at.replace('Z', '+00:00'))
+        if deadline.tzinfo is None or deadline <= datetime.now().astimezone():
+            raise ValueError('next report time must be in the future with an explicit timezone')
+        manifest = load_manifest(args.manifest)
+        manifest.setdefault('reporting', {}).update(
+            last_reported_at=datetime.now().astimezone().isoformat(timespec='seconds'),
+            last_report_reason=args.reason, next_report_at=deadline.isoformat(timespec='seconds'),
+        )
+        save_manifest(manifest)
+        write_or_print(workflow_status(manifest), args.out)
+        return 0
+    if args.command == "resume":
+        from dataclasses import asdict
+        from utils.large_text_multilingual_pipeline import resume_pipeline
+        result = resume_pipeline(args.manifest, retry_failed=args.retry_failed, api_concurrency=args.api_concurrency)
+        write_or_print({key: str(value) if isinstance(value, Path) else value for key, value in asdict(result).items()}, args.out)
         return 0
     if args.command == "reconcile":
         manifest = finalize_recovered_manifest(
@@ -525,6 +578,13 @@ def main(argv: list[str] | None = None) -> int:
             proofread_batch_size=args.proofread_batch_size,
             proofread_workers=args.proofread_workers,
             source_mode=args.source_mode,
+            glossary_receipt=args.glossary_receipt,
+            task_mode=args.task_mode,
+            api_concurrency=args.api_concurrency,
+            retry_failed=args.retry_failed,
+            review_relay_config=args.review_relay_config,
+            audit_relay_config=args.audit_relay_config,
+            style_hint_file=args.style_hint_file,
         )
         payload = asdict(result)
         write_or_print({key: str(value) if isinstance(value, Path) else value for key, value in payload.items()}, args.out)

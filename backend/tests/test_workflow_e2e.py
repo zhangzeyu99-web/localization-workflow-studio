@@ -1739,7 +1739,8 @@ def test_announcement_task_txt_multilingual_flow_uses_selected_constraint_priori
             qa_wb.close()
 
 
-def test_fake_provider_runs_english_workflow_end_to_end(tmp_path: Path) -> None:
+@pytest.mark.parametrize("resume_mutation", [None, "input", "output", "response", "interrupted"])
+def test_fake_provider_runs_english_workflow_end_to_end(tmp_path: Path, monkeypatch, resume_mutation) -> None:
     workbook = tmp_path / "sample-language.xlsx"
     _sample_workbook(workbook)
 
@@ -1831,10 +1832,38 @@ def test_fake_provider_runs_english_workflow_end_to_end(tmp_path: Path) -> None:
         assert project_detail_response.json()["stats"]["translation_runs"] == 1
         assert project_detail_response.json()["stats"]["qa_runs"] == 0
         assert project_detail_response.json()["stats"]["langs"] == 1
+        response_path = batch_dir.parent / "translation_response.jsonl"
+        if resume_mutation in {"input", "output"}:
+            changed_path = Path(source_artifact["path"] if resume_mutation == "input" else final_artifact["path"])
+            changed = load_workbook(changed_path)
+            changed.active["B2" if resume_mutation == "input" else "C2"] = "Changed after completion"
+            changed.save(changed_path)
+            changed.close()
+        elif resume_mutation == "response":
+            rows = [json.loads(line) for line in response_path.read_text(encoding="utf-8").splitlines()]
+            rows[0]["translation"] = "Changed after completion"
+            response_path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+        elif resume_mutation == "interrupted":
+            db.update_run(run["id"], status="failed")
+        paths = [Path(source_artifact["path"]), Path(final_artifact["path"]), response_path,
+                 Path(next(artifact for artifact in result["artifacts"] if artifact["kind"] == "raw_translated_workbook")["path"])]
+        before = {path: path.read_bytes() for path in paths}
+
+        async def unexpected_translation(**kwargs):
+            pytest.fail("Completed or already-applied runs must not call translation again")
+
+        monkeypatch.setattr("app.workflow.translation._translate_rows_with_orchestration", unexpected_translation)
         resume_response = client.post(f"/api/runs/{run['id']}/translate", json={"provider": "test-fake", "batch_size": 3})
-        assert resume_response.status_code == 200, resume_response.text
-        resume_events = client.get(f"/api/runs/{run['id']}/events").json()
-        assert any("resume: batch 1/2 already completed" in event["message"] for event in resume_events)
+        assert {path: path.read_bytes() for path in paths} == before
+        assert db.get_run(run["id"])["status"] == ("failed" if resume_mutation == "interrupted" else "passed")
+        if resume_mutation:
+            assert resume_response.status_code == 500
+            assert "未覆盖或重译" in resume_response.text
+        else:
+            assert resume_response.status_code == 200, resume_response.text
+            assert resume_response.json()["run"]["metadata"]["input_artifacts"]["qa_final_workbook"] == final_artifact["id"]
+            resume_events = client.get(f"/api/runs/{run['id']}/events").json()
+            assert any("resume: verified completed workbook" in event["message"] for event in resume_events)
 
 
 

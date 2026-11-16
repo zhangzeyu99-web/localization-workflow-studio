@@ -19,6 +19,7 @@ from utils.ui_length_checker import check_ui_length
 from utils.variable_checker import CheckResult, check_all as check_variables
 from utils.quantity_guard import quantity_issues
 from utils.semantic_constraints import semantic_constraint_issues
+from utils.structured_text_template import JSON_HARD_ISSUES
 
 HTML_ENTITY_PATTERN = re.compile(r'&(?:#[0-9]+|#x[0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);')
 INTERNAL_TOKEN_PATTERN = re.compile(r'\b[A-Z]{2,}[A-Z0-9]*\d[A-Z0-9]*\b')
@@ -39,6 +40,12 @@ CJK_PATTERN = re.compile(r'[\u3400-\u9fff]')
 MIN_NUMBERED_TERM_GROUP_SIZE = 3
 
 DEFAULT_HARD_ISSUES = {
+    'translation_not_text',
+    'invalid_xml_character',
+    'excel_text_too_long',
+    'excel_escape_literal',
+    'markup_binding_mismatch',
+    *JSON_HARD_ISSUES,
     'number_missing',
     'semantic_entity_number_missing',
     'semantic_action_condition_missing',
@@ -99,7 +106,7 @@ class HarnessResult:
         }
 
 
-def check_row(row_id, source: str, translation: str, lang: str = 'en', punctuation_mode: str | None = None) -> list[CheckResult]:
+def check_row(row_id, source: str, translation: str, lang: str = 'en', punctuation_mode: str | None = None, *, text_type: str = '') -> list[CheckResult]:
     """Run all row-level hard gates used by the harness."""
     results: list[CheckResult] = []
     source = str(source or '')
@@ -108,12 +115,13 @@ def check_row(row_id, source: str, translation: str, lang: str = 'en', punctuati
     results.extend(check_variables(row_id, source, translation))
     from utils.large_text_multilingual_gate import pair_integrity_issues
     for issue_type, detail in pair_integrity_issues({'cn': source}, lang, translation, punctuation_mode):
-        if issue_type in {'number_missing', 'newline_mismatch'} and not any(r.check_type == issue_type for r in results):
+        if issue_type in {'translation_not_text', 'invalid_xml_character', 'excel_text_too_long', 'excel_escape_literal', 'markup_binding_mismatch',
+                          'number_missing', 'newline_mismatch', *JSON_HARD_ISSUES} and not any(r.check_type == issue_type for r in results):
             results.append(CheckResult(row_id, issue_type, 'error', detail, source, translation))
     for issue_type, detail in quantity_issues(source, translation, lang) + semantic_constraint_issues(source, translation, lang):
         results.append(CheckResult(row_id, issue_type, 'error', detail, source, translation))
     results.extend(check_chinese_residue(row_id, translation, lang=lang))
-    results.extend(check_readability(row_id, source, translation, lang=lang))
+    results.extend(check_readability(row_id, source, translation, lang=lang, text_type=text_type))
     results.extend(_check_surface_regressions(row_id, source, translation, lang=lang, punctuation_mode=punctuation_mode))
 
     if any(r.check_type == 'internal_token_leak' for r in results):
@@ -458,7 +466,8 @@ def _check_surface_regressions(row_id, source: str, translation: str, lang: str 
             translation,
         ))
 
-    for check_type, message in punctuation_issues(translation, lang, punctuation_mode).items():
+    from utils.structured_text_template import json_punctuation_surface
+    for check_type, message in punctuation_issues(json_punctuation_surface(source, translation), lang, punctuation_mode).items():
         results.append(_issue(
             row_id,
             check_type,
@@ -514,6 +523,16 @@ def _visible_start(text: str) -> str:
 
 
 def _has_leading_lowercase(source: str, translation: str) -> bool:
+    from utils.structured_text_template import parse_template
+    try:
+        template = parse_template(translation)
+        source_template = parse_template(source)
+    except ValueError:
+        template = source_template = None  # Structural QA reports malformed JSON separately.
+    if template and source_template and template.is_json and source_template.is_json:
+        return any(_has_leading_lowercase(
+            ''.join(part.value for part in source_template.leaves.get(path, [])),
+            ''.join(part.value for part in parts)) for path, parts in template.leaves.items())
     if re.match(r'^\s*\d', translation):
         return False
     if _starts_with_runtime_payload(translation):

@@ -27,6 +27,22 @@ ET.register_namespace("", MAIN_NS)
 ET.register_namespace("r", REL_NS)
 
 
+def cell_text_issues(value: object) -> list[tuple[str, str]]:
+    """Reject values Excel cannot preserve; never coerce, sanitize or clip."""
+    if not isinstance(value, str):
+        return [('translation_not_text', 'translation must be a string')]
+    invalid = re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]', value)
+    if invalid:
+        return [('invalid_xml_character', f'invalid XML character U+{ord(invalid[0]):04X} at offset {invalid.start()}')]
+    if re.search(r'_x[0-9A-Fa-f]{4}_', value):
+        return [('excel_escape_literal', 'reserved _xHHHH_ text differs between Excel and XML readers; requires explicit encoding handling')]
+    # Use the conservative UTF-16 limit for Windows Excel interoperability.
+    units = len(value.encode('utf-16-le')) // 2
+    if units > 32767:
+        return [('excel_text_too_long', f'cell needs {units} UTF-16 units; maximum is 32767; no truncation allowed')]
+    return []
+
+
 @dataclass(frozen=True)
 class WritebackResult:
     output_dir: Path
@@ -39,7 +55,7 @@ class WritebackResult:
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return [
         json.loads(line)
-        for line in path.read_text(encoding="utf-8-sig").splitlines()
+        for line in path.read_text(encoding="utf-8-sig").split('\n')
         if line.strip()
     ]
 
@@ -95,39 +111,69 @@ def _sheet_xml_paths(entries: dict[str, bytes]) -> dict[str, str]:
     return result
 
 
-def _patch_sheet(xml: bytes, changes: list[tuple[int, int, str]]) -> bytes:
-    text = xml.decode("utf-8")
+_ROW_PATTERN = re.compile(
+    r'<(?P<prefix>[A-Za-z_][\w.-]*:)?row\b(?P<attrs>[^>]*?)(?<!/)>'
+    r'(?P<content>.*?)(?:</(?P=prefix)row>|</row>)', re.DOTALL,
+)
+
+
+def _patch_row(row_body: str, prefix: str, changes: list[tuple[int, int, str]]) -> str:
     for row_number, column, value in changes:
-        row_pattern = re.compile(
-            rf'(<row\b(?=[^>]*\br="{row_number}")[^>]*>)(.*?)(</row>)',
-            re.DOTALL,
-        )
-        row_match = row_pattern.search(text)
-        if row_match is None:
-            raise ValueError(f"worksheet row is missing: {row_number}")
         reference = f"{get_column_letter(column)}{row_number}"
         preserve = ' xml:space="preserve"' if value[:1].isspace() or value[-1:].isspace() else ""
-        encoded = escape(value)
-        row_body = row_match.group(2)
+        # XML normalizes literal CR to LF. Entities retain the accepted value.
+        encoded = escape(value).replace("\r", "&#13;")
         cell_pattern = re.compile(
-            rf'<c\b(?=[^>]*\br="{re.escape(reference)}")(?P<attrs>[^>]*?)(?:\s*/>|>(?P<body>.*?)</c>)',
+            rf'<{re.escape(prefix)}c\b(?=[^>]*\br="{re.escape(reference)}")(?P<attrs>[^>]*?)(?:\s*/>|>(?P<body>.*?)</{re.escape(prefix)}c>)',
             re.DOTALL,
         )
         cell_match = cell_pattern.search(row_body)
         if cell_match is not None:
             attributes = re.sub(r'\s+t="[^"]*"', "", cell_match.group("attrs"))
-            replacement = f'<c{attributes} t="inlineStr"><is><t{preserve}>{encoded}</t></is></c>'
+            replacement = f'<{prefix}c{attributes} t="inlineStr"><{prefix}is><{prefix}t{preserve}>{encoded}</{prefix}t></{prefix}is></{prefix}c>'
             row_body = row_body[: cell_match.start()] + replacement + row_body[cell_match.end() :]
         else:
-            replacement = f'<c r="{reference}" t="inlineStr"><is><t{preserve}>{encoded}</t></is></c>'
+            replacement = f'<{prefix}c r="{reference}" t="inlineStr"><{prefix}is><{prefix}t{preserve}>{encoded}</{prefix}t></{prefix}is></{prefix}c>'
             insert_at = len(row_body)
-            for existing in re.finditer(r'<c\b[^>]*\br="([A-Z]+)\d+"', row_body):
+            for existing in re.finditer(rf'<{re.escape(prefix)}c\b[^>]*\br="([A-Z]+)\d+"', row_body):
                 if _column_index(existing.group(1)) > column:
                     insert_at = existing.start()
                     break
             row_body = row_body[:insert_at] + replacement + row_body[insert_at:]
-        text = text[: row_match.start(2)] + row_body + text[row_match.end(2) :]
-    return text.encode("utf-8")
+    return row_body
+
+
+def _patch_sheet(xml: bytes, changes: list[tuple[int, int, str]]) -> bytes:
+    if not changes:
+        return xml
+    text = xml.decode("utf-8")
+    wanted = {str(row) for row, _, _ in changes}
+    matches = {}
+    for match in _ROW_PATTERN.finditer(text):
+        numbers = re.findall(r'\br="([^"]*)"', match.group('attrs'))
+        if len(numbers) > 1:
+            raise ValueError("worksheet row has ambiguous row attributes")
+        if numbers and numbers[0] in wanted:
+            matches.setdefault(numbers[0], match)
+    grouped = defaultdict(list)
+    for row, column, value in changes:
+        if str(row) not in matches:
+            raise ValueError(f"worksheet row is missing: {row}")
+        get_column_letter(column)
+        if not isinstance(value, str):
+            raise TypeError("worksheet replacement must be text")
+        if issues := cell_text_issues(value):
+            raise ValueError(f"invalid cell text R{row}C{column}: {issues}")
+        grouped[str(row)].append((row, column, value))
+    # Scan/copy the large XML once; retain every non-target byte and namespace.
+    chunks, cursor = [], 0
+    for row in sorted(grouped, key=lambda key: matches[key].start()):
+        match = matches[row]
+        chunks.append(text[cursor:match.start('content')])
+        chunks.append(_patch_row(match.group('content'), match.group('prefix') or '', grouped[row]))
+        cursor = match.end('content')
+    chunks.append(text[cursor:])
+    return ''.join(chunks).encode("utf-8")
 
 
 def _column_index(letters: str) -> int:
@@ -153,13 +199,20 @@ def _style_validation(entries: dict[str, bytes]) -> int:
     return invalid
 
 
-def validate_xlsx(path: Path) -> dict[str, Any]:
+def validate_xlsx(path: Path, *, expected_cells: dict[str, list[tuple[int, int, str]]] | None = None) -> dict[str, Any]:
     with zipfile.ZipFile(path, "r") as archive:
         entries = {name: archive.read(name) for name in archive.namelist()}
     invalid = _style_validation(entries)
-    workbook = load_workbook(path, read_only=False, data_only=False)
+    with path.open('rb') as stream:
+        workbook = load_workbook(stream, read_only=False, data_only=False)
     try:
         sheet_count = len(workbook.sheetnames)
+        for sheet_name, changes in (expected_cells or {}).items():
+            sheet = workbook[sheet_name]
+            for row, column, value in changes:
+                cell = sheet.cell(row, column)
+                if cell.value != value or cell.data_type != 's':
+                    raise ValueError(f"target readback mismatch: {path.name}:{sheet_name}!{cell.coordinate}")
     finally:
         workbook.close()
     return {
@@ -209,8 +262,32 @@ def write_translation_workbooks(
     target_langs: list[str],
     output_dir: Path,
 ) -> WritebackResult:
+    output_dir = output_dir.resolve()
+    sources = {source.resolve() for source in inputs}
+    if any((output_dir / source.name).resolve() in sources for source in inputs):
+        raise ValueError('output must not overwrite a source workbook')
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    # No importable output until every workbook passes exact readback.
+    with tempfile.TemporaryDirectory(prefix='.translation-stage-', dir=output_dir.parent) as directory:
+        staged = Path(directory) / 'ready'
+        result = _write_translation_workbooks(inputs=inputs, cache_jsonl=cache_jsonl,
+                                              target_langs=target_langs, output_dir=staged)
+        if output_dir.exists():
+            if not output_dir.is_dir() or any(output_dir.iterdir()):
+                raise FileExistsError(f'output directory is not empty: {output_dir}')
+            output_dir.rmdir()  # Empty destination only; never remove a prior delivery.
+        staged.rename(output_dir)
+    return WritebackResult(output_dir, result.output_files, result.source_rows,
+                           result.written_cells, result.invalid_style_refs)
+
+
+def _write_translation_workbooks(
+    *, inputs: list[Path], cache_jsonl: Path, target_langs: list[str], output_dir: Path,
+) -> WritebackResult:
     target_langs = [str(lang).upper() for lang in target_langs]
     cache_rows = _read_jsonl(cache_jsonl)
+    if not inputs or not cache_rows or not target_langs or len(set(target_langs)) != len(target_langs):
+        raise ValueError('writeback requires nonempty inputs/cache and unique target languages')
     inputs_by_name = {path.name: path for path in inputs}
     if len(inputs_by_name) != len(inputs):
         raise ValueError("input workbooks must have unique file names")
@@ -229,6 +306,8 @@ def write_translation_workbooks(
         changes_by_sheet: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
         try:
             columns_by_sheet: dict[str, tuple[int | None, int, dict[str, int]]] = {}
+            max_rows_by_sheet: dict[str, int] = {}
+            seen = set()
             for row in grouped.get(name, []):
                 sheet_name = str(row.get("sheet") or "")
                 if sheet_name not in workbook.sheetnames:
@@ -236,6 +315,7 @@ def write_translation_workbooks(
                 sheet = workbook[sheet_name]
                 if sheet_name not in columns_by_sheet:
                     headers = _headers(sheet)
+                    max_rows_by_sheet[sheet_name] = sheet.max_row
                     id_column = next(
                         (index + 1 for index, header in enumerate(headers) if header in {"id", "key"}),
                         None,
@@ -247,6 +327,11 @@ def write_translation_workbooks(
                     )
                 id_column, source_column, target_columns = columns_by_sheet[sheet_name]
                 row_number = int(row["row"])
+                if (sheet_name, row_number) in seen:
+                    raise ValueError(f"duplicate cache row: {name}:{sheet_name}!R{row_number}")
+                seen.add((sheet_name, row_number))
+                if row_number < 2 or row_number > max_rows_by_sheet[sheet_name]:
+                    raise ValueError(f"source row outside data range: {name}:{sheet_name}!R{row_number}")
                 current_id = sheet.cell(row=row_number, column=id_column).value if id_column else row_number
                 if str(current_id) != str(row.get("id") or row_number):
                     raise ValueError(
@@ -266,8 +351,10 @@ def write_translation_workbooks(
                     )
                 translations = row.get("translations") or {}
                 for lang in target_langs:
-                    target = str(translations.get(lang) or "").strip()
-                    if not target:
+                    target = translations.get(lang)
+                    if issues := cell_text_issues(target):
+                        raise ValueError(f"invalid target: {name}:{sheet_name}!R{row_number}:{lang}: {issues}")
+                    if not target.strip():
                         raise ValueError(
                             f"blank target translation: {name}:{sheet_name}!R{row_number}:{lang}"
                         )
@@ -279,7 +366,7 @@ def write_translation_workbooks(
             workbook.close()
         output = output_dir / name
         invalid_style_refs += _patch_workbook(source, output, changes_by_sheet)
-        validation = validate_xlsx(output)
+        validation = validate_xlsx(output, expected_cells=changes_by_sheet)
         if not validation["ok"]:
             raise ValueError(f"writeback validation failed: {validation}")
 

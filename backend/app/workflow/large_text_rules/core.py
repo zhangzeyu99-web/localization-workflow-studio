@@ -7,6 +7,7 @@ from typing import Any
 from .punctuation_policy import punctuation_issues
 from .quantity_guard import quantity_issues, visible_text, WORDS
 from .semantic_constraints import semantic_constraint_issues
+from .structured_text_template import json_structure_issues
 
 
 TOKEN_RE = re.compile(r"\\n|<@\d+>|\{[^{}\s]+\}|%[sdif]|##\d+|#[A-Za-z]\d*#|</?[A-Za-z][^>\s]*[^>]*>|\[[A-Za-z0-9_:/#=.,-]+\]")
@@ -119,8 +120,46 @@ def source_text(row: dict[str, Any]) -> str:
     return str(row.get("cn") or row.get("CN") or row.get("source") or "")
 
 
+def _protected_text_parts(text: str) -> tuple[bool, list[str]]:
+    """Use decoded JSON values, never container syntax, as token surfaces."""
+    from .structured_text_template import parse_template
+    try:
+        template = parse_template(text)
+    except ValueError:
+        # Invalid JSON remains subject to the independent strict structure gate.
+        return False, [text]
+    if not template.is_json:
+        return False, [text]
+    return True, ["".join(part.value for part in parts) for parts in template.leaves.values()]
+
+
+def automatic_protected_tokens(text: str) -> set[str]:
+    is_json, parts = _protected_text_parts(text)
+    tokens = {token for part in parts for token in TOKEN_RE.findall(part)
+              if is_auto_protected_token(token)}
+    if is_json:
+        # JSON encodes physical leaf newlines; distinguish these from literal \n.
+        tokens.update(char for char in ("\r", "\n") if any(char in part for part in parts))
+    return tokens
+
+
+def protected_token_counts(text: str, tokens: list[str], *, reference: str | None = None) -> dict[str, int]:
+    """Count in the source-selected surface, including unknown explicit contracts."""
+    is_json, source_parts = _protected_text_parts(text if reference is None else reference)
+    _, parts = _protected_text_parts(text)
+    return {
+        token: (sum(part.count(token) for part in parts)
+                if is_json and any(token in part for part in source_parts)
+                else text.count(token))
+        for token in tokens
+    }
+
+
 def protected_tokens(row: dict[str, Any]) -> list[str]:
     tokens = []
+    source = source_text(row)
+    is_json, parts = _protected_text_parts(source)
+    auto_tokens = automatic_protected_tokens(source)
     raw_tokens = row.get("tokens") or row.get("protected_tokens") or []
     if isinstance(raw_tokens, str):
         try:
@@ -130,7 +169,32 @@ def protected_tokens(row: dict[str, Any]) -> list[str]:
             raw_tokens = [raw_tokens]
     if isinstance(raw_tokens, list):
         tokens.extend(str(token) for token in raw_tokens if str(token))
-    tokens.extend(token for token in TOKEN_RE.findall(source_text(row)) if is_auto_protected_token(token))
+    if is_json and tokens:
+        from .structured_text_template import JSON_STRING_RE
+        spans = [match.span() for match in JSON_STRING_RE.finditer(source)]
+        legacy = list(TOKEN_RE.finditer(source))
+        normalized = []
+        for token in tokens:
+            if any(token in part for part in parts):
+                normalized.append(token)
+                continue
+            matches = [match for match in legacy if match[0] == token]
+            if matches and all(not any(start < match.start() and match.end() < end
+                                       for start, end in spans) for match in matches):
+                # Old pack metadata can contain a whole compact JSON object/array.
+                # Only discard tokens proven to cross this source's JSON boundary.
+                continue
+            if matches:
+                try:
+                    decoded = json.loads('"' + token + '"')
+                except ValueError:
+                    decoded = None
+                if decoded in auto_tokens:
+                    normalized.append(decoded)
+                    continue
+            normalized.append(token)  # Unrecognized explicit constraints stay strict.
+        tokens = normalized
+    tokens.extend(auto_tokens)
     return sorted(set(tokens), key=len, reverse=True)
 
 
@@ -220,7 +284,7 @@ def parse_number_token(token: str) -> Decimal | None:
 
 
 def normalize_spelled_multipliers(text: str) -> str:
-    # 数词属于数量单位时先合并，不能把 one million 中的 one 当作独立的 1。
+    # Merge the amount first; the one in "one million" is not a separate 1.
     words = "zero|one|two|three|four|five|six|seven|eight|nine|ten"
     return re.sub(
         rf"\b({words})\s+(thousand|million|billion)\b",
@@ -283,12 +347,6 @@ def source_numeric_values(row: dict[str, Any], *, preserve_small: bool = False) 
 def numeric_value_present(value: Decimal, targets: set[Decimal]) -> bool:
     if value in targets:
         return True
-    if abs(value) >= Decimal("1000"):
-        for target in targets:
-            if target == 0:
-                continue
-            if abs(target - value) / abs(value) <= Decimal("0.005"):
-                return True
     if Decimal("1") <= value <= Decimal("99"):
         if (Decimal("1900") + value) in targets or (Decimal("2000") + value) in targets:
             return True
@@ -338,8 +396,27 @@ def _check_required_terms(issues: list[dict[str, Any]], row: dict[str, Any], key
         if not (hit.get("required") or hit.get("strict")):
             continue
         variants = _accepted_term_variants(hit, lang)
-        if variants and not any(variant in target for variant in variants):
-            source = hit.get("source") or hit.get("CN") or hit.get("term") or ""
+        source = hit.get("source") or hit.get("CN") or hit.get("term") or ""
+        missing = bool(variants) and not any(variant in target for variant in variants)
+        if hit.get('enforcement') == 'shared' and variants:
+            from .quality_harness_terms import _enforces_contextual_term, term_enforcement_kind
+            from .quality_harness_rules import _check_person_name_terms, _check_terms
+            from .term_checker import is_exact_term_metadata
+            category = str(hit.get('category') or '')
+            primary = str((hit.get('translations') or {}).get(lang) or variants[0])
+            kind = term_enforcement_kind(source, primary, category, reference_en=hit.get('reference_en', ''))
+            if kind in {'soft', 'skip'}:
+                continue
+            if kind == 'person':
+                missing = all(_check_person_name_terms(key, source_text(row), target, [(source, variant)])
+                              for variant in variants)
+            else:
+                entry = {'primary': primary, 'variants': variants,
+                         'enforce_in_context': _enforces_contextual_term(category),
+                         'exact_match': is_exact_term_metadata(category)}
+                missing = any(issue.severity == 'error' for issue in _check_terms(
+                    key, source_text(row), target, {source: entry}, lang=lang.lower()))
+        if missing:
             # 主控语境裁决只豁免这一格的精确源/译文，不能扩成全局代词变体。
             waivers = row.get("term_waivers") or []
             if any(isinstance(waiver, dict)
@@ -357,7 +434,11 @@ def _check_required_terms(issues: list[dict[str, Any]], row: dict[str, Any], key
 def pair_integrity_issues(row: dict[str, Any], lang: str, target: str, punctuation_mode: str | None = None) -> list[tuple[str, str]]:
     """Shared source/target checks for cache validation and actual file readback."""
     source = source_text(row)
-    issues = list(punctuation_issues(target, lang, punctuation_mode).items())
+    issues = json_structure_issues(source, target)
+    from .xlsx_translation_writeback import cell_text_issues
+    issues.extend(cell_text_issues(target))
+    from .structured_text_template import json_punctuation_surface
+    issues.extend(punctuation_issues(json_punctuation_surface(source, target), lang, punctuation_mode).items())
     if lang.upper() not in CJK_ALLOWED_LANGS and CJK_RE.search(target):
         issues.append(("cjk_residue", "target still contains CJK ideographs"))
     if MOJIBAKE_RE.search(target):
@@ -365,15 +446,25 @@ def pair_integrity_issues(row: dict[str, Any], lang: str, target: str, punctuati
     from .semantic_regression import known_semantic_regressions
     issues.extend(("known_semantic_regression", detail) for detail in known_semantic_regressions(row, lang, target))
     tokens = protected_tokens(row)
+    source_counts = protected_token_counts(source, tokens)
+    target_counts = protected_token_counts(target, tokens, reference=source)
     for token in tokens:
-        required = max(1, source.count(token))
-        actual = target.count(token)
+        required = max(1, source_counts[token])
+        actual = target_counts[token]
         if actual < required:
             issues.append(("protected_token_missing", f"missing protected token {token}: expected {required}, got {actual}"))
         elif actual > required:
             issues.append(("protected_token_extra", f"extra protected token {token}: expected {required}, got {actual}"))
     source_markup = any(re.match(r"</?[A-Za-z]", token) for token in tokens)
-    for token in set(TOKEN_RE.findall(target)) - set(tokens):
+    readable_angle_names = bool(re.search(r'<[^<>]*[\u3400-\u9fff][^<>]*>', source))
+    if source_markup and not readable_angle_names and not _protected_text_parts(source)[0]:
+        from .structured_text_template import _json_token_binding, tokenize_template
+        try:
+            if _json_token_binding(tokenize_template(source)) != _json_token_binding(tokenize_template(target)):
+                issues.append(('markup_binding_mismatch', 'technical tag order or variable formatting scope changed'))
+        except ValueError:
+            issues.append(('markup_binding_mismatch', 'unterminated technical tag'))
+    for token in automatic_protected_tokens(target) - set(tokens):
         if not is_auto_protected_token(token):
             continue
         if token.startswith(("{", "<@", "%", "#")) or (not source_markup and re.match(r"</?[A-Za-z]", token)):
@@ -391,6 +482,16 @@ def pair_integrity_issues(row: dict[str, Any], lang: str, target: str, punctuati
         if re.search(r'每[^，。；\n]{0,16}1\s*(?:次|个|名|辆)', source_visible):
             each = r'\b(?:each|every|per)\b' if base_lang == 'en' else r'\bcada\b'
             if re.search(each, target_visible, re.I): target_numbers.add(Decimal(1))
+    if base_lang == 'de':
+        months=('Januar','Februar','März','April','Mai','Juni','Juli','August','September','Oktober','November','Dezember')
+        def localized_date_range(match):
+            month,start,end_month,end=map(int,match.groups())
+            if month!=end_month or not 1<=month<=12 or not (1<=start<=31 and 1<=end<=31):
+                return match[0]
+            pattern=rf'\b(?:vom|von)\s+{start}\.\s*(?:bis|[-–])\s*{end}\.\s+{months[month-1]}\b'
+            return ' ' if re.search(pattern,target_visible,re.I) else match[0]
+        # Only a complete, matching calendar range can replace these numeric tokens.
+        source_visible=re.sub(r'(?<![\d.])(\d{1,2})\.(\d{1,2})\s*[-–~]\s*(\d{1,2})\.(\d{1,2})(?=日期间|活动期间|期间)',localized_date_range,source_visible)
     source_row = {**row, 'cn': source_visible}
     missing = {value for value in source_numeric_values(source_row, preserve_small=base_lang in WORDS) if not numeric_value_present(value, target_numbers)}
     if missing:
@@ -401,4 +502,6 @@ def pair_integrity_issues(row: dict[str, Any], lang: str, target: str, punctuati
     issues.extend((issue.check_type, issue.message) for issue in check_bbcode_tags(0, source, target) + check_newlines(0, source, target))
     if source.count('\n') != target.count('\n'):
         issues.append(('newline_mismatch', f"Physical newline count mismatch: source={source.count(chr(10))}, target={target.count(chr(10))}"))
+    if re.findall(r'\r\n|\r|\n', source) != re.findall(r'\r\n|\r|\n', target):
+        issues.append(('newline_mismatch', 'physical line-ending sequence changed'))
     return list(dict.fromkeys(issues))

@@ -1,31 +1,17 @@
-# 同步说明（请勿直接修改本目录）
+# 工作流同步说明
 
-本目录是本地化工作流的**同步产物**，不是维护源。
+本目录是翻译、QA、回填与交付的运行时同步副本，维护源为 `D:\project\localization-workflow-project`。业务逻辑只在维护源修改；工作台侧的同步规则维护于 `scripts/sync_workflow_sources.py`。
 
-- 维护源（single maintenance source）：`D:\project\localization-workflow-project`（远端 https://github.com/zhangzeyu99-web/localization-workflow ）
-- 职责：语言表翻译/校对 harness、大文本多语言 runner/gate/retro、公告 DOCX 处理、本地 QA。
-- 同步方向：只允许 源仓库 → 本目录。任何直接改本目录的行为都是错误，会在下次同步时被覆盖。
+- 用户授权同步后，从通过受影响验证并已提交的源版本运行 `python scripts/sync_workflow_sources.py localization`；源工作区有无关改动时，使用该提交的干净检出，不混入未发布内容。
+- 上游测试在原维护源保留；`tests/` 不进入同步范围，也不恢复已有镜像测试副本。工作台自己的集成测试继续保留。
+- 脚本只直接读回本次复制的文件，不生成 SHA 或全目录哈希清单。
+- 同步影响工作台运行入口时，检查工作台对应的精简集成用例；不重复运行上下游整套测试。
+- 纯规则由 `scripts/sync_large_text_product_rules.py` 生成；新增依赖须经产品/上游行为一致性与实际 subprocess 入口验证，不只检查复制成功。
+- 具体排除项以 `TARGETS` 配置为准；产品所需 scripts、utils、templates、fixtures 保留，`SYNC.md` 在工作台侧维护。
 
-## 给 AI/Agent 的规则
+## 2026-11-16 本地同步基线
 
-1. 需要改本地化工作流逻辑时：到 `D:\project\localization-workflow-project` 修改，先跑源仓库 `python -m pytest -q` 全绿。
-2. 源仓库提交后，在 studio 仓库根执行统一同步脚本：
-
-```powershell
-python scripts/sync_workflow_sources.py localization
-```
-
-3. 脚本会自动做镜像复制 + 逐文件哈希读回校验（失败即非零退出）。
-4. **强制门禁**：本目录中的 `process_language.py`、`scripts/run_quality_harness.py`、`scripts/run_translation_harness.py` 是工作台 backend 的 subprocess 运行时依赖（见各文件 `Boundary:` 标注）。每次同步后必须跑：
-
-```powershell
-python -m pytest workflow/localization/tests -q   # 本目录测试
-python -m pytest backend/tests -q                 # 产品契约门禁，必须全绿
-```
-
-5. 同步范围：源仓库的代码与测试（`cli.py`、`process_language.py`、`workspace_runner.py`、`scripts/`、`utils/`、`tests/`、`templates/`、`fixtures/`、`requirements.txt`）。不同步源仓库私有资产：`docs/`、`tools/`、`examples/`、根目录中文文档/PDF/样例 xlsx、`README.md`、`AGENTS.md`。`SYNC.md` 保留在 studio 侧。
-6. backend 里的 `app/workflow/large_text.py` 是从本目录 `utils/large_text_multilingual_gate.py` port 的受控复制，规则以本目录为准；改 gate 规则后要检查 `backend/tests/test_large_text_productization.py` parity 测试。
-
-## 当前同步基线
-
-- 最近一次同步：见 studio CHANGELOG 与 git 历史中 `chore: sync workflow/localization` 提交。
+- 维护源提交：`8c4d4b6969f73957951e3d58fb99d9639208cd8c`，从该提交的干净检出同步；未带入维护源其他未提交改动。
+- 已验入口：`scripts/sync_large_text_product_rules.py --check` 零漂移；`backend/tests/test_workflow_rule_sync.py` 和 `test_large_text_productization.py` 校验结构、数量及共享术语规则一致性。
+- 实际接口验收：`test_workflow_e2e.py` 的英文翻译、公告多语和已有译文 QA；完成任务复用同时校验输入/语言、持久化响应、成功记录及实际成品。输入、响应或成品被修改，以及已生成 raw 文件但未完成验收的重试，均拒绝覆盖与重译并保留文件。
+- 上述为本地集成验收；不包含线上部署、真实模型质量验收或客户任务重跑。

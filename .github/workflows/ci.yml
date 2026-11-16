@@ -27,9 +27,6 @@ jobs:
           python -m pip install -r workflow/localization/requirements.txt
       - name: Backend and repository tests
         run: python -m pytest -q
-      - name: Localization workflow baseline
-        working-directory: workflow/localization
-        run: python -m pytest -q
       - name: Glossary workflow baseline
         working-directory: workflow/glossary
         run: python -m pytest -q

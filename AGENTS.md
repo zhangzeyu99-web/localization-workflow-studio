@@ -5,8 +5,8 @@
 - `workflow/localization` 和 `workflow/glossary` 是**同步产物**，禁止直接修改；两者的维护源分别是：
   - 本地化工作流（翻译校对/大文本）：`D:\project\localization-workflow-project`（github.com/zhangzeyu99-web/localization-workflow）
   - 术语提取（项目 brief/术语提取）：`D:\codex\glossary-extraction-workflow`（github.com/zhangzeyu99-web/glossary-extraction-workflow）
-- 修改流程：改源仓库 → 源仓库测试全绿并提交 → 在 studio 根跑 `python scripts/sync_workflow_sources.py <localization|glossary|all>`（自动镜像 + 哈希读回校验）→ 跑同步后门禁。
-- 同步后门禁：glossary 跑 `python -m pytest workflow/glossary/tests -q`；localization 必须额外跑 `python -m pytest backend/tests -q`（`process_language.py`、`run_quality_harness.py`、`run_translation_harness.py` 是 backend subprocess 依赖）。
+- 用户授权同步工作台后，按以下流程执行：改源仓库 → 源仓库受影响行为验证通过并提交 → 在 studio 根跑 `python scripts/sync_workflow_sources.py <localization|glossary|all>`（复用既有同步入口，不额外计算目录或文件哈希）→ 仅验证受影响行为。源仓库修改不自动授权工作台同步；源工作区有其他改动时，从已提交的干净版本同步，不混入未发布改动。
+- 上游测试只在维护源保留，不同步进 `workflow/*/tests`；工作台保留自己的精简集成测试。修改 `process_language.py`、`run_quality_harness.py`、`run_translation_harness.py` 等 subprocess 接口时，运行受影响的工作台用例，不重复跑上游整套。
 - 细则见各目录 `SYNC.md`；每个入口脚本的 `Boundary:` docstring 标注 product-runtime / agent-only 归属。
 
 ## 翻译执行边界
@@ -21,7 +21,6 @@
 ## 大文本多语言任务
 
 - 产品内长文本/多语言工作流以 `backend/app/workflow/multilingual.py` 和 `backend/app/workflow/translation_orchestrator.py` 为准，Codex/Agent 不是产品运行依赖。
-- Agent 处理本地大 workbook/DOCX 任务时，使用 `workflow/localization/scripts/run_large_text_multilingual_runner.py` 生成 manifest，用 `run_large_text_multilingual_gate.py` 做 preflight/cache-lint/apply-dry-run/readback-gate，用 `run_large_text_multilingual_retro.py` 做复盘。
-- API 负责语义翻译；本地 gate 只做可确定检查，不把 Google 或外部机翻作为初译来源。
-- 深度逐句校对只有在用户明确要求时启用 subagent；subagent 只能输出 JSONL 审校建议，不直接写最终文件，主控合并后必须重跑结构 QA。
+- Agent 本地大文本 V2 任务从维护源 `D:\project\localization-workflow-project` 执行，先读其 `AGENTS.md`、`docs/LARGE_TEXT_MULTILINGUAL_WORKFLOW_V2.md` 和 `docs/RELAY_STABLE_EXECUTION.md`。新译走 `--task-mode translate`，本次目标格须为空；已有译文深校走 `--task-mode review`，不清空或先重译。中断后用 `status`/`resume` 复用 checkpoint，不重复启动整批。
+- V2 的翻译、逐句校对和独立二审统一走中转 API，不启动 Codex subagent，也不在失败时自动切换通道。普通 CLI、translation harness 和公告 DOCX 的 Agent 审校继续沿用维护源各入口的协作规范；仅用户要求深校时扩大到深度逐句审校，建议合并后仍须验证真实成品。产品端采用自身运行入口，不将 Agent V2 规则同步等同于产品能力已接入。
 - 最终交付目录只保留最终文件和 QA 摘要，不混入 manifest、workpack、response、jsonl、log 等过程文件。
