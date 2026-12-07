@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, Check, Download, Square, Zap } from 'lucide-react'
 import { api } from '../../apiClient'
-import { artifactPickerLabel, uniqueArtifactsByContent } from '../../domain/artifacts'
-import { groupQuickTasks, quickTaskIdOfRun, type QuickTaskGroup, type QuickTaskSessionScope } from '../../domain/quickTaskLifecycle'
+import { artifactFileName, artifactPickerLabel, uniqueArtifactsByContent } from '../../domain/artifacts'
+import { groupQuickTasks, quickTaskIdOfRun, quickTaskQaBlockReason, type QuickTaskGroup, type QuickTaskSessionScope } from '../../domain/quickTaskLifecycle'
 import { quickWorkflowQueueJob, queueJobStatusText } from '../../domain/jobQueues'
 import { aiProviderConfigurationReminder } from '../../domain/providerSettings'
 import { canSkipModelTranslation, effectiveBatchSize, isTranslationRunResumable } from '../../domain/translationFlow'
@@ -64,6 +64,7 @@ export function QuickTaskWizard({
   onContinueTask,
   onViewResult,
   isCurrentScope,
+  onStatusChange,
 }: {
   project: Project
   busy: boolean
@@ -80,6 +81,7 @@ export function QuickTaskWizard({
   onContinueTask: (group: QuickTaskGroup) => void
   onViewResult: (run: Run | null) => void
   isCurrentScope: (scope: QuickTaskSessionScope) => boolean
+  onStatusChange: (scope: QuickTaskSessionScope, message: string) => void
 }) {
   const initialInputArtifactId = String(initialRun?.metadata?.input_artifact_id || '')
   const initialInputArtifact = (project.artifacts || []).find((artifact) => artifact.id === initialInputArtifactId) || null
@@ -99,11 +101,12 @@ export function QuickTaskWizard({
   const [inputMode, setInputMode] = useState<'paste' | 'upload'>(initialInputArtifact ? 'upload' : 'paste')
   const [pastedText, setPastedText] = useState('')
   const [maxQuickStep, setMaxQuickStep] = useState(initialRun ? 3 : 1)
-  const [localStatus, setLocalStatus] = useState('')
+  const [referenceUploadVersion, setReferenceUploadVersion] = useState(0)
   const [inputInspectionBusy, setInputInspectionBusy] = useState(false)
   const [inputInspectionError, setInputInspectionError] = useState('')
   const inputRequestRef = useRef(0)
   const [starting, setStarting] = useState(false)
+  const [stopping, setStopping] = useState(false)
   const contextLockedRef = useRef(false)
   const [deliveryBusy, setDeliveryBusy] = useState(false)
   const [deliveryError, setDeliveryError] = useState('')
@@ -114,6 +117,9 @@ export function QuickTaskWizard({
   const [previewTitle, setPreviewTitle] = useState('')
   const [previewError, setPreviewError] = useState('')
   const accept = useCallback(() => isCurrentScope(scope), [isCurrentScope, scope.projectId, scope.taskId, scope.generation])
+  const reportStatus = useCallback((message: string) => {
+    if (accept()) onStatusChange(scope, message)
+  }, [accept, onStatusChange, scope.projectId, scope.taskId, scope.generation])
 
   useEffect(() => {
     if (!inputArtifact?.id) {
@@ -126,7 +132,7 @@ export function QuickTaskWizard({
       .then((result) => {
         if (canceled || !accept()) return
         setReadiness(result)
-        if (canSkipModelTranslation(result) && !contextLockedRef.current) setObjective('qa')
+        if (canSkipModelTranslation(result) && !quickTaskQaBlockReason(inputArtifact) && !contextLockedRef.current) setObjective('qa')
       })
       .catch(() => {
         if (!canceled && accept()) setReadiness(null)
@@ -139,7 +145,7 @@ export function QuickTaskWizard({
     if (!isCurrentInput()) return
     setInputInspectionBusy(true)
     setInputInspectionError('')
-    setLocalStatus('')
+    reportStatus('正在识别输入语言...')
     try {
       const inspected = await api<TranslationTargets>(`/api/projects/${scope.projectId}/artifacts/${artifact.id}/translation-targets`)
       if (!isCurrentInput()) return
@@ -153,8 +159,13 @@ export function QuickTaskWizard({
       setLanguage(suggested)
       setMaxQuickStep((current) => Math.max(current, 2))
       setQuickStep(2)
+      reportStatus('输入已就绪，可添加本次参考。')
     } catch {
-      if (isCurrentInput()) setInputInspectionError('输入已上传，语言识别失败。请重试识别，无需重新上传。')
+      if (isCurrentInput()) {
+        const message = '输入已上传，语言识别失败。请重试识别，无需重新上传。'
+        setInputInspectionError(message)
+        reportStatus(message)
+      }
     } finally {
       if (isCurrentInput()) setInputInspectionBusy(false)
     }
@@ -167,6 +178,7 @@ export function QuickTaskWizard({
     setInputArtifact(null)
     setTargets(null)
     setReadiness(null)
+    setObjective('translate')
     setInputInspectionError('')
     setInputInspectionBusy(false)
     setMaxQuickStep(1)
@@ -185,7 +197,8 @@ export function QuickTaskWizard({
   }
 
   async function uploadReference(file: File) {
-    if (contextLockedRef.current) return
+    if (contextLockedRef.current || startedRun) return
+    setReferenceUploadVersion((value) => value + 1)
     const artifact = await onUploadFile(file, 'quick_reference', accept)
     if (!artifact || !accept() || contextLockedRef.current) return
     setReferenceArtifacts((items) => uniqueArtifactsByContent([artifact, ...items]))
@@ -194,13 +207,18 @@ export function QuickTaskWizard({
   const startingRef = useRef(false)
   async function start() {
     if (!inputArtifact || startingRef.current || contextLockedRef.current || !accept()) return
+    const qaBlockReason = objective === 'qa' ? quickTaskQaBlockReason(inputArtifact) : ''
+    if (qaBlockReason) {
+      reportStatus(qaBlockReason)
+      return
+    }
     startingRef.current = true
     contextLockedRef.current = true
     setStarting(true)
     setDeliveryError('')
     setDeliveryFiles([])
     setServerDeliveryFiles([])
-    setLocalStatus('')
+    reportStatus('正在准备快速任务...')
     try {
       const run = await onStartQuickTask({ inputArtifact, referenceArtifacts, objective, language, taskId: scope.taskId, accept })
       if (run && accept() && quickTaskIdOfRun(run) === scope.taskId) setStartedRun(run)
@@ -218,16 +236,19 @@ export function QuickTaskWizard({
         const updated = await api<Run>(`/api/runs/${startedRun.id}`)
         if (canceled || !accept() || quickTaskIdOfRun(updated) !== scope.taskId) return
         setStartedRun(updated)
-        if (!['queued', 'running'].includes(updated.status)) void onRefreshProject(scope)
+        if (!['queued', 'running'].includes(updated.status)) {
+          reportStatus(`${quickTaskName(updated)} · ${quickRunStatusLabel(updated)}${updated.status === 'passed' ? '，正在生成交付。' : '，可查看任务详情。'}`)
+          void onRefreshProject(scope)
+        }
       } catch {
-        if (!canceled && accept()) setLocalStatus('任务状态刷新失败，稍后会继续重试。')
+        if (!canceled && accept()) reportStatus('任务状态刷新失败，稍后会继续重试。')
       }
     }, 1500)
     return () => {
       canceled = true
       window.clearInterval(timer)
     }
-  }, [startedRun?.id, startedRun?.status, scope.projectId, scope.taskId, scope.generation, accept, onRefreshProject])
+  }, [startedRun?.id, startedRun?.status, scope.projectId, scope.taskId, scope.generation, accept, onRefreshProject, reportStatus])
 
   const readBackDelivery = useCallback(async (files: DeliveryFile[]) => {
     let textResult = ''
@@ -250,10 +271,10 @@ export function QuickTaskWizard({
     setDeliveryText(textResult)
     setDeliveryFiles(files)
     setDeliveryError('')
-    setLocalStatus(`交付已生成并读回：${files.length} 个文件`)
+    reportStatus(`交付已完成：${files.length} 个文件，可下载或开始下一任务。`)
     await onRefreshProject(scope)
     return true
-  }, [accept, onRefreshProject, scope.projectId, scope.taskId, scope.generation])
+  }, [accept, onRefreshProject, reportStatus, scope.projectId, scope.taskId, scope.generation])
 
   const deliveryPostingRef = useRef(false)
   const generateDelivery = useCallback(async () => {
@@ -261,6 +282,7 @@ export function QuickTaskWizard({
     deliveryPostingRef.current = true
     setDeliveryBusy(true)
     setDeliveryError('')
+    reportStatus('正在生成并读取交付文件...')
     let serverReady = serverDeliveryFiles.length > 0
     try {
       let files = serverDeliveryFiles
@@ -287,13 +309,13 @@ export function QuickTaskWizard({
     } catch (error) {
       if (accept()) {
         setDeliveryError(String(error).replace(/^Error:\s*/, ''))
-        setLocalStatus(serverReady ? '服务端交付已生成，但浏览器读回失败；请重试读取。' : '交付未完成，请在当前任务中重试。')
+        reportStatus(serverReady ? '服务端交付已生成，但浏览器读回失败；请重试读取。' : '交付未完成，请在当前任务中重试。')
       }
     } finally {
       deliveryPostingRef.current = false
       if (accept()) setDeliveryBusy(false)
     }
-  }, [startedRun?.id, startedRun?.status, serverDeliveryFiles, scope.projectId, scope.taskId, scope.generation, accept, readBackDelivery])
+  }, [startedRun?.id, startedRun?.status, serverDeliveryFiles, scope.projectId, scope.taskId, scope.generation, accept, readBackDelivery, reportStatus])
 
   const attemptedDeliveryRunRef = useRef('')
   useEffect(() => {
@@ -304,17 +326,22 @@ export function QuickTaskWizard({
   }, [startedRun?.id, startedRun?.status, deliveryFiles.length, generateDelivery])
 
   async function stopRun() {
-    if (!startedRun || !['queued', 'running'].includes(startedRun.status) || !accept()) return
-    setLocalStatus('正在停止快速任务...')
+    if (!startedRun || stopping || !['queued', 'running'].includes(startedRun.status) || !accept()) return
+    setStopping(true)
+    reportStatus('正在请求停止快速任务...')
     const endpoint = startedRun.kind === 'qa' ? 'qa' : 'translate'
     try {
       const stopped = await api<Run>(`/api/runs/${startedRun.id}/${endpoint}/cancel`, { method: 'POST' })
       if (!accept()) return
       setStartedRun(stopped)
-      setLocalStatus('快速任务已停止，可返回项目后开始新任务。')
+      reportStatus(['queued', 'running'].includes(stopped.status)
+        ? '取消已受理，正在等待当前步骤停止。'
+        : `快速任务 · ${quickRunStatusLabel(stopped)}，可返回项目后开始新任务。`)
       await onRefreshProject(scope)
     } catch (error) {
-      if (accept()) setLocalStatus(`停止失败：${String(error).replace(/^Error:\s*/, '')}`)
+      if (accept()) reportStatus(`停止失败：${String(error).replace(/^Error:\s*/, '')}`)
+    } finally {
+      if (accept()) setStopping(false)
     }
   }
 
@@ -353,8 +380,10 @@ export function QuickTaskWizard({
   ))
   const awaitingAutoDelivery = projectStartedRun?.status === 'passed' && !deliveryFiles.length && !deliveryError
   const contextLocked = starting || startedRunActive || deliveryBusy || awaitingAutoDelivery
+  const referenceContextLocked = contextLocked || Boolean(projectStartedRun)
   contextLockedRef.current = contextLocked
-  const canStart = Boolean(inputArtifact && !busy && !contextLocked && !runBlocksRestart)
+  const qaBlockReason = quickTaskQaBlockReason(inputArtifact)
+  const canStart = Boolean(inputArtifact && !busy && !contextLocked && !runBlocksRestart && !(objective === 'qa' && qaBlockReason))
   const resumableCurrentRun = Boolean(
     projectStartedRun
     && quickTaskIdOfRun(projectStartedRun) === scope.taskId
@@ -365,7 +394,10 @@ export function QuickTaskWizard({
     : resumableCurrentRun
       ? `继续 ${lang.short} 翻译`
       : `开始 ${lang.short} 翻译`
-  const effectiveStatus = queueJobStatusText(quickQueueJob) || status
+  const queueStatus = startedRunActive ? queueJobStatusText(quickQueueJob) : ''
+  useEffect(() => {
+    if (queueStatus && !deliveryFiles.length) reportStatus(queueStatus)
+  }, [queueStatus, deliveryFiles.length, reportStatus])
   const runtimeInput = startedRun
     ? (project.artifacts || []).find((artifact) => artifact.id === startedRun.metadata?.input_artifact_id)
       || (inputArtifact?.id === startedRun.metadata?.input_artifact_id ? inputArtifact : null)
@@ -383,7 +415,7 @@ export function QuickTaskWizard({
         </div>
         <button className="btn btn-ghost" onClick={onBack}><ArrowLeft size={16} aria-hidden="true" />返回项目概览</button>
       </div>
-      <div className="quick-steps">
+      {!deliveryFiles.length ? <div className="quick-steps">
         {['投入内容', '投入参考', '目标并启动'].map((title, index) => (
           <button
             key={title}
@@ -394,16 +426,16 @@ export function QuickTaskWizard({
             <span>{index + 1}</span>{title}
           </button>
         ))}
-      </div>
-      <ActionStatus status={localStatus || effectiveStatus} busy={busy || starting || deliveryBusy} />
-      {starting || startedRun ? (
+      </div> : null}
+      {!deliveryFiles.length ? <ActionStatus status={status} busy={busy || starting || deliveryBusy} /> : null}
+      {!deliveryFiles.length && (starting || startedRun) ? (
         <div className="scan-explain" data-testid="quick-task-runtime" style={{ marginBottom: 12 }}>
           <strong>{starting ? '正在启动快速任务' : `${quickTaskName(startedRun!)} · ${quickRunStatusLabel(startedRun!)}`}</strong>
           <span>{languageSpec(normalizeLanguageCode(startedRun?.language) || language).short} · {runtimeInput ? artifactPickerLabel(runtimeInput) : '输入记录不可用'}{startedRun ? ` · ${startedRun.id}` : ''}</span>
           {contextLocked ? <span>{deliveryBusy || awaitingAutoDelivery ? '正在生成并读回交付，暂不能修改任务内容。' : '任务处理中，前面步骤仅供回看；更换内容请先停止，再新建任务。'}</span> : null}
           {startedRun ? (
             <div className="row-actions wrap">
-              {startedRunActive ? <button className="btn btn-ghost" data-testid="quick-task-stop" onClick={stopRun}><Square size={14} aria-hidden="true" />停止任务</button> : null}
+              {startedRunActive ? <button className="btn btn-ghost" data-testid="quick-task-stop" disabled={stopping} onClick={stopRun}><Square size={14} aria-hidden="true" />{stopping ? '正在请求停止...' : '停止任务'}</button> : null}
               <button className="btn btn-ghost" data-testid="quick-task-detail" onClick={() => onViewResult(startedRun)}>查看详情</button>
               {quickStep !== 3 ? <button className="btn btn-ghost" onClick={() => setQuickStep(3)}>返回任务结果</button> : null}
             </div>
@@ -411,6 +443,20 @@ export function QuickTaskWizard({
         </div>
       ) : null}
       <div className="quick-task-card">
+        {deliveryFiles.length ? (
+          <>
+            <QuickDeliveryResult files={deliveryFiles} text={deliveryText} onBack={onBack} onStartNext={onStartNextTask} />
+            <details className="quick-completed-info" data-testid="quick-completed-info">
+              <summary>查看任务信息</summary>
+              <div className="quick-launch-grid">
+                <div className="quick-block"><strong>任务</strong><span>{startedRun ? quickTaskName(startedRun) : '快速任务'} · {lang.short}</span></div>
+                <div className="quick-block"><strong>输入</strong><span>{runtimeInput ? artifactFileName(runtimeInput) : '输入记录不可用'}</span></div>
+                <div className="quick-block"><strong>本次参考</strong><span>{referenceArtifacts.length ? referenceArtifacts.map(artifactFileName).join('、') : '未添加临时参考'}</span></div>
+              </div>
+              <button className="btn btn-ghost" data-testid="quick-task-detail" onClick={() => onViewResult(startedRun)}>查看运行详情</button>
+            </details>
+          </>
+        ) : <>
         {quickStep === 1 ? (
           <>
             <div className="panel-title"><span className="badge">STEP 1</span>投入要处理的内容</div>
@@ -443,13 +489,21 @@ export function QuickTaskWizard({
             <div className="panel-title"><span className="badge">STEP 2</span>投入可选参考</div>
             <div className="panel-desc">默认已经使用项目提示词、项目术语和译文归档；这里上传的术语表、风格说明或参考素材只作为本次任务的临时约束。</div>
             <div className="quick-reference-row">
-              <fieldset disabled={contextLocked} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-                <FileBox label="上传本次参考（可选）" onFile={uploadReference} testId="quick-reference-upload" />
+              <fieldset disabled={referenceContextLocked} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+                <FileBox key={referenceUploadVersion} label="上传本次参考（可选）" onFile={uploadReference} testId="quick-reference-upload" />
               </fieldset>
               <div className="quick-reference-summary">
                 <strong>已上传 {referenceArtifacts.length} 个参考</strong>
-                <span>不会写入项目资产库；启动时会生成 reference snapshot。</span>
-                {referenceArtifacts.length ? <div className="row-actions wrap">{referenceArtifacts.map((artifact) => <ArtifactNote key={artifact.id} artifact={artifact} compact />)}</div> : null}
+                <span>{referenceContextLocked ? '已启动任务使用启动时的参考；更换参考请开始新任务。' : '只用于本次任务；移除不会删除已上传文件。'}</span>
+                {referenceArtifacts.map((artifact) => (
+                  <div className="row-actions wrap quick-reference-item" key={artifact.id} data-testid="quick-reference-item">
+                    <ArtifactNote artifact={artifact} compact />
+                    <button className="btn btn-ghost btn-sm" disabled={referenceContextLocked || busy} aria-label={`移除参考 ${artifactFileName(artifact)}`} onClick={() => {
+                      setReferenceArtifacts((items) => items.filter((item) => item.id !== artifact.id))
+                      reportStatus(`已从本次任务移除参考：${artifactFileName(artifact)}`)
+                    }}>移除</button>
+                  </div>
+                ))}
               </div>
             </div>
             <div className="actions inline-actions">
@@ -467,8 +521,9 @@ export function QuickTaskWizard({
                 <label>任务目标</label>
                 <div className="segmented-control">
                   <button data-testid="quick-objective-translate" className={objective === 'translate' ? 'active' : ''} disabled={contextLocked} onClick={() => setObjective('translate')}>翻译</button>
-                  <button data-testid="quick-objective-qa" className={objective === 'qa' ? 'active' : ''} disabled={contextLocked} onClick={() => setObjective('qa')}>校对</button>
+                  <button data-testid="quick-objective-qa" className={objective === 'qa' ? 'active' : ''} disabled={contextLocked || Boolean(qaBlockReason)} aria-describedby={qaBlockReason ? 'quick-qa-restriction' : undefined} onClick={() => setObjective('qa')}>校对</button>
                 </div>
+                {qaBlockReason ? <em id="quick-qa-restriction" data-testid="quick-qa-restriction">{qaBlockReason}</em> : null}
               </div>
               <label className="quick-block">
                 <span>目标语言</span>
@@ -495,11 +550,9 @@ export function QuickTaskWizard({
                 <button className="btn btn-ghost" data-testid="quick-delivery-retry" disabled={deliveryBusy} onClick={() => { void generateDelivery() }}>{serverDeliveryFiles.length ? '重试读取交付' : '重试生成交付'}</button>
               </div>
             ) : null}
-            {deliveryFiles.length ? (
-              <QuickDeliveryResult files={deliveryFiles} text={deliveryText} onBack={onBack} onStartNext={onStartNextTask} />
-            ) : null}
           </>
         ) : null}
+        </>}
       </div>
       {quickGroups.length ? (
         <div className="card tight quick-history-card">

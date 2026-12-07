@@ -49,10 +49,10 @@ export interface ProjectOverviewProps {
   onGlossaryPreview: () => void
   onGlossaryImport: (options?: ArchiveImportReadbackOptions) => void | Promise<boolean>
   onGlossaryExtract: () => void
-  onAddTerm: (form: FormData) => void
+  onAddTerm: (form: FormData) => Promise<boolean>
   onUpdateTerm: (term: GlossaryTerm, updates: Partial<GlossaryTerm>) => Promise<void>
   onDeleteTerm: (term: GlossaryTerm) => Promise<boolean>
-  onAddTranslation: (form: FormData) => void
+  onAddTranslation: (form: FormData) => Promise<boolean>
   onUpdateTranslation: (entry: TranslationEntry, updates: Partial<TranslationEntry>) => Promise<void>
   onDeleteTranslation: (entry: TranslationEntry) => Promise<boolean>
   onUploadArchive: (file: File) => Promise<Artifact | null>
@@ -183,7 +183,7 @@ function ProjectOverviewImpl({
       <div className="proj-head">
         <div className="page-title-lockup">
           <span className="page-title-icon"><FolderKanban size={20} aria-hidden="true" /></span>
-          <div><h2>{project.name}</h2><div className="desc">项目总览与当前任务入口</div></div>
+          <div><h2>{project.name}</h2>{tab === 'meta' ? <div className="desc">项目总览与当前任务入口</div> : null}</div>
         </div>
         <div className="row-actions">
           {authEnabled && can(PROJECT_MANAGE) ? <button className="btn btn-ghost" data-testid="open-project-members" onClick={() => setMembersOpen(true)}><Users size={16} aria-hidden="true" />成员</button> : null}
@@ -192,7 +192,15 @@ function ProjectOverviewImpl({
           {canRunTasks ? <button className="btn btn-ghost" data-testid="overview-quick-task" onClick={onStartQuickTask}><Zap size={16} aria-hidden="true" />快速任务</button> : null}
         </div>
       </div>
-      <div className="stat-grid">
+      <div className="view-tabs" aria-label="项目工作区">
+        <button className={`view-tab ${tab === 'meta' ? 'active' : ''}`} onClick={() => setTab('meta')}><FileText size={15} aria-hidden="true" />元信息</button>
+        <button className={`view-tab ${tab === 'glossary' ? 'active' : ''}`} onClick={() => setTab('glossary')}><BookOpenText size={15} aria-hidden="true" />术语表</button>
+        <button className={`view-tab ${tab === 'translation' ? 'active' : ''}`} onClick={() => setTab('translation')}><Languages size={15} aria-hidden="true" />翻译</button>
+        <button className={`view-tab ${tab === 'qa' ? 'active' : ''}`} onClick={() => setTab('qa')}><Wrench size={15} aria-hidden="true" />校对</button>
+        <button className={`view-tab ${tab === 'archive' ? 'active' : ''}`} onClick={() => setTab('archive')}><Archive size={15} aria-hidden="true" />译文归档</button>
+        <button className={`view-tab ${tab === 'delivery' ? 'active' : ''}`} onClick={() => setTab('delivery')}><PackageCheck size={15} aria-hidden="true" />交付</button>
+      </div>
+      {tab === 'meta' ? <div className="stat-grid">
         <button type="button" className="stat-card stat-action" onClick={() => setTab('translation')} title="进入语言包翻译任务">
           <div className="num">{languageTaskCount}</div><div className="lbl">语言包任务</div><div className="stat-hint">进入翻译</div>
         </button>
@@ -205,7 +213,7 @@ function ProjectOverviewImpl({
         <button type="button" className="stat-card stat-action" onClick={() => setTab('archive')} title="查看译文归档">
           <div className="num">{project.stats.archived_rows || 0}</div><div className="lbl">已归档文本</div><div className="stat-hint">查看归档</div>
         </button>
-      </div>
+      </div> : null}
       {tab === 'meta' && activityRuns.length ? (
         <div className="project-activity-panel">
           <div className="section-head">
@@ -230,22 +238,14 @@ function ProjectOverviewImpl({
           ) : null}
         </div>
       ) : null}
-      <AnnouncementProjectPanel
+      {tab === 'meta' && announcementTaskCount > 0 ? <AnnouncementProjectPanel
         tasks={project.announcement_tasks || []}
         holdTaskId={announcementCancelHoldTaskId}
         onStartAnnouncement={onStartAnnouncement}
         onStartTask={onStartAnnouncementTask}
         onBeginCancelHold={onBeginAnnouncementCancelHold}
         onCancelHold={onCancelAnnouncementHold}
-      />
-      <div className="view-tabs">
-        <button className={`view-tab ${tab === 'meta' ? 'active' : ''}`} onClick={() => setTab('meta')}><FileText size={15} aria-hidden="true" />元信息</button>
-        <button className={`view-tab ${tab === 'glossary' ? 'active' : ''}`} onClick={() => setTab('glossary')}><BookOpenText size={15} aria-hidden="true" />术语表</button>
-        <button className={`view-tab ${tab === 'translation' ? 'active' : ''}`} onClick={() => setTab('translation')}><Languages size={15} aria-hidden="true" />翻译</button>
-        <button className={`view-tab ${tab === 'qa' ? 'active' : ''}`} onClick={() => setTab('qa')}><Wrench size={15} aria-hidden="true" />校对</button>
-        <button className={`view-tab ${tab === 'archive' ? 'active' : ''}`} onClick={() => setTab('archive')}><Archive size={15} aria-hidden="true" />译文归档</button>
-        <button className={`view-tab ${tab === 'delivery' ? 'active' : ''}`} onClick={() => setTab('delivery')}><PackageCheck size={15} aria-hidden="true" />交付</button>
-      </div>
+      /> : null}
       {tab === 'meta' ? (
         <MetaTab
           project={project}

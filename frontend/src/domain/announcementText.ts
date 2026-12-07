@@ -5,7 +5,10 @@
 export function announcementStatusLabel(status?: string, parentStatus?: string): string {
   if (parentStatus === 'failed' && ['queued', 'running'].includes(status || '')) return '需继续/修复'
   const labels: Record<string, string> = {
+    draft: '待完善资料',
+    pending: '待处理',
     created: '已创建',
+    source_ready: '源文档已就绪',
     constraints_ready: '约束已识别',
     languages_ready: '目标语言已确认',
     terms_ready: '术语已提取',
@@ -14,11 +17,16 @@ export function announcementStatusLabel(status?: string, parentStatus?: string):
     queued: '后台排队',
     running: '后台翻译中',
     needs_input: '需要确认/继续',
+    awaiting_ai_response: '等待译文',
     translated: '译文已导入',
     applied: '已回填',
+    applied_with_blockers: '已回填，需复核问题',
+    passed: '已完成',
     delivered: '已交付',
     canceled: '已取消',
+    abandoned: '已放弃',
+    closed: '已关闭',
     failed: '失败',
   }
-  return labels[status || ''] || status || '未开始'
+  return labels[status || ''] || (status ? '状态待确认' : '未开始')
 }

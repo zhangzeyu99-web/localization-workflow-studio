@@ -29,7 +29,7 @@ export function ActiveJobsPanel({
     const cancelRequested = job.cancel_requested || requestedJobIds.has(job.job_id)
     if (connection.failed) {
       if (job.archive_committed) return '归档已提交；完成状态待确认'
-      if (cancelRequested) return '取消请求已接受；停止状态待确认'
+      if (cancelRequested) return '取消已受理，停止待确认'
       return `上次读取：${queueJobStatusText(job).split(' · ')[0]}`
     }
     return cancelRequested && !job.archive_committed ? '正在停止，等待当前步骤结束' : queueJobStatusText(job).split(' · ')[0]

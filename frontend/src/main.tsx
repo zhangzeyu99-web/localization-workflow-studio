@@ -1,6 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { FolderKanban, Languages, LogOut, Plus, Settings, UserCog, WandSparkles, Zap } from 'lucide-react'
+import { ChevronDown, FolderKanban, Languages, LogOut, Menu, Plus, Settings, UserCog, WandSparkles, Zap } from 'lucide-react'
 import './styles.css'
 import './styles/workbench.css'
 import { API, api } from './apiClient'
@@ -84,6 +84,10 @@ function App() {
   const [tab, setTab] = useState<ProjectTab>('meta')
   const [step, setStep] = useState(1)
   const [newProjectOpen, setNewProjectOpen] = useState(false)
+  const [projectSwitcherOpen, setProjectSwitcherOpen] = useState(false)
+  const [headerToolsOpen, setHeaderToolsOpen] = useState(false)
+  const headerToolsRef = useRef<HTMLDivElement>(null)
+  const headerToolsButtonRef = useRef<HTMLButtonElement>(null)
   const [deleteProjectTarget, setDeleteProjectTarget] = useState<Project | null>(null)
   const [deleteHoldProjectId, setDeleteHoldProjectId] = useState('')
   const deleteHoldTimer = useRef<number | null>(null)
@@ -371,6 +375,10 @@ function App() {
   const setStatusForProject = useCallback((projectId: string, message: string) => {
     if (isCurrentProject(projectId)) setStatus(message)
   }, [isCurrentProject])
+
+  const setQuickTaskStatus = useCallback((scope: QuickTaskSessionScope, message: string) => {
+    if (isCurrentQuickTaskSession(scope)) setStatusForProject(scope.projectId, message)
+  }, [isCurrentQuickTaskSession, setStatusForProject])
 
   const setBusyForProject = useCallback((projectId: string, value: boolean) => {
     if (isCurrentProject(projectId)) setBusy(value)
@@ -1316,6 +1324,15 @@ function App() {
   const backendVersion = runtimeVersion?.version || ''
   const versionMismatch = Boolean(backendVersion) && backendVersion !== 'unknown' && backendVersion !== bundleVersion
 
+  useEffect(() => {
+    if (!headerToolsOpen) return
+    const closeOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !headerToolsRef.current?.contains(event.target)) setHeaderToolsOpen(false)
+    }
+    document.addEventListener('pointerdown', closeOutside)
+    return () => document.removeEventListener('pointerdown', closeOutside)
+  }, [headerToolsOpen])
+
   return (
     <div className="shell">
       <div className="app">
@@ -1341,9 +1358,17 @@ function App() {
             >
               {versionMismatch ? `v${bundleVersion} / 后端 v${backendVersion} 版本不一致` : `v${bundleVersion}`}
             </span>
+            <div className={`header-tools ${headerToolsOpen ? 'is-open' : ''}`} ref={headerToolsRef} onKeyDown={(event) => {
+              if (event.key === 'Escape' && !(event.target instanceof Element && event.target.closest('.modal-mask'))) {
+                setHeaderToolsOpen(false)
+                headerToolsButtonRef.current?.focus()
+              }
+            }}>
+              <button type="button" className="btn btn-ghost header-tools-toggle" ref={headerToolsButtonRef} aria-label="工作台菜单" aria-expanded={headerToolsOpen} aria-controls="header-tools-content" onClick={() => setHeaderToolsOpen((open) => !open)}><Menu size={20} aria-hidden="true" /></button>
+              <div className="header-tools-content" id="header-tools-content">
             {!authEnabled ? <OperatorIdentityControl /> : null}
-            {showSettingsButton ? <button className="btn btn-ghost" onClick={() => setSettingsOpen(true)}><Settings size={16} aria-hidden="true" />设置</button> : null}
-            {authEnabled && can(ADMIN) ? <button className="btn btn-ghost" data-testid="open-user-management" onClick={() => setUserManagementOpen(true)}><UserCog size={16} aria-hidden="true" />用户管理</button> : null}
+            {showSettingsButton ? <button className="btn btn-ghost" onClick={() => { setHeaderToolsOpen(false); setSettingsOpen(true) }}><Settings size={16} aria-hidden="true" />设置</button> : null}
+            {authEnabled && can(ADMIN) ? <button className="btn btn-ghost" data-testid="open-user-management" onClick={() => { setHeaderToolsOpen(false); setUserManagementOpen(true) }}><UserCog size={16} aria-hidden="true" />用户管理</button> : null}
             {authEnabled && user ? (
               <div className="current-user-chip" data-testid="current-user-chip">
                 <span className="current-user-name">{user.display_name || user.username}</span>
@@ -1351,11 +1376,17 @@ function App() {
                 <button className="btn btn-ghost btn-sm" onClick={() => { void logout() }}><LogOut size={14} aria-hidden="true" />退出</button>
               </div>
             ) : null}
+              </div>
+            </div>
           </div>
         </header>
 
         <div className="layout">
-          <aside className="sidebar">
+          <aside className={`sidebar ${projectSwitcherOpen ? 'projects-expanded' : ''}`}>
+            <button type="button" className="project-switcher" aria-label={`切换项目，当前${current?.name || '未选择项目'}`} aria-expanded={projectSwitcherOpen} aria-controls="project-navigation" onClick={() => setProjectSwitcherOpen((open) => !open)}>
+              <FolderKanban size={17} aria-hidden="true" /><span>{current?.name || '选择或新建项目'}</span><ChevronDown size={16} aria-hidden="true" />
+            </button>
+            <div className="project-navigation" id="project-navigation">
             <div className="sidebar-title"><FolderKanban size={15} aria-hidden="true" />项目</div>
             <div className="project-list">
               {projects.map((project) => (
@@ -1373,6 +1404,7 @@ function App() {
                   onSelect={(project, event) => {
                     const saved = projectNavigationRef.current.get(project.id)
                     selectProject(project, event)
+                    if (!event.defaultPrevented) setProjectSwitcherOpen(false)
                     if (event.defaultPrevented || project.id === currentId) return
                     invalidateQuickTaskSession(project.id)
                     setView(saved?.view === 'quick' ? 'overview' : (saved?.view || 'overview'))
@@ -1382,7 +1414,8 @@ function App() {
                 />
               ))}
             </div>
-            {can(PROJECT_READ) ? <button className="new-project-btn" onClick={() => setNewProjectOpen(true)}><Plus size={15} aria-hidden="true" />新建项目</button> : null}
+            {can(PROJECT_READ) ? <button className="new-project-btn" onClick={() => { setProjectSwitcherOpen(false); setNewProjectOpen(true) }}><Plus size={15} aria-hidden="true" />新建项目</button> : null}
+            </div>
             <div className="sidebar-title quick"><Zap size={15} aria-hidden="true" />快捷入口</div>
             <button className="project-item quick-entry" onClick={() => {
               if (!current) return
@@ -1489,6 +1522,7 @@ function App() {
                     jobQueues={jobQueues}
                     settings={settings}
                     scope={quickTaskSession}
+                    onStatusChange={setQuickTaskStatus}
                     initialRun={quickTaskInitialRun}
                     onBack={() => {
                       beginQuickTaskSession(current.id, `quick-idle-${createQuickTaskId()}`)

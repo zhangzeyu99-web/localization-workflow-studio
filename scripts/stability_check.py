@@ -21,6 +21,12 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / ".tmp" / "stability"
 
 
+def _print_status(message: str) -> None:
+    """Keep status prefixes while escaping characters stdout cannot encode."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(message.encode(encoding, errors="backslashreplace").decode(encoding))
+
+
 class StabilityCheck:
     def __init__(
         self,
@@ -49,12 +55,12 @@ class StabilityCheck:
             data = fn()
             result = {"name": name, "ok": True, "seconds": round(time.perf_counter() - start, 3), "summary": self._summary(data)}
             self.results.append(result)
-            print(json.dumps(result, ensure_ascii=False))
+            print(json.dumps(result, ensure_ascii=True))
             return data
         except Exception as exc:
             result = {"name": name, "ok": False, "seconds": round(time.perf_counter() - start, 3), "error": str(exc)}
             self.results.append(result)
-            print(json.dumps(result, ensure_ascii=False))
+            print(json.dumps(result, ensure_ascii=True))
             raise
 
     def get(self, path: str, timeout: int = 60) -> Any:
@@ -358,13 +364,13 @@ class StabilityCheck:
         finally:
             report_path = self.fixture_dir / "stability-report.json"
             report_path.write_text(json.dumps({"base_url": self.base_url, "project_id": self.project_id, "results": self.results}, ensure_ascii=False, indent=2), encoding="utf-8")
-            print(f"report={report_path}")
+            _print_status(f"report={report_path}")
             if self.project_id and not self.keep_project:
                 try:
                     self.delete(f"/api/projects/{self.project_id}")
-                    print(f"deleted_project={self.project_id}")
+                    _print_status(f"deleted_project={self.project_id}")
                 except Exception as exc:
-                    print(f"delete_project_failed={self.project_id}: {exc}")
+                    _print_status(f"delete_project_failed={self.project_id}: {exc}")
 
 
 def main() -> int:

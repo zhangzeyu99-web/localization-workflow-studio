@@ -280,7 +280,7 @@ export function AnnouncementWizard({
           <span className="page-title-icon"><Megaphone size={20} aria-hidden="true" /></span>
           <div>
           <h2>公告翻译</h2>
-          <div className="desc">单文档多语言外文本工作流：先提取公告术语，再从项目译文归档反查既有译法，最后完成 AI 翻译、QA 回填和交付。不会使用谷歌机翻。</div>
+          <div className="desc">上传公告，核对术语与译文，校对后下载同格式文件。</div>
           </div>
         </div>
         <button className="btn btn-ghost" onClick={onBack}><ArrowLeft size={16} aria-hidden="true" />返回项目概览</button>
@@ -296,9 +296,18 @@ export function AnnouncementWizard({
           onPointerLeave={onCancelAnnouncementHold}
           onPointerCancel={onCancelAnnouncementHold}
         >
-          <span>当前公告任务：{activeTask.title || activeTask.id}</span>
+          <span>当前公告任务：{activeTask.title || '未命名公告'}</span>
           <em>STEP {step}/9 · {announcementStatusLabel(activeTask.status)}{announcementTaskCanCancel(activeTask) ? ' · 长按取消' : ''}</em>
         </div>
+      ) : null}
+      {activeTask ? (
+        <details className="delivery-advanced announcement-task-details">
+          <summary>任务详情</summary>
+          <div className="workflow-note-grid compact-grid">
+            <div><strong>任务编号</strong><span>{activeTask.id}</span></div>
+            <div><strong>系统状态</strong><span>{activeTask.status}</span></div>
+          </div>
+        </details>
       ) : null}
 
       <div className="announcement-shell">
@@ -316,7 +325,7 @@ export function AnnouncementWizard({
           ) : step === 1 ? (
             <>
               <div className="panel-title"><span className="badge">STEP 1</span>公告资料</div>
-              <div className="panel-desc">上传一个待翻译公告文档。v1 支持 DOCX / TXT / XLSX；默认交付同格式，同时保留 Excel 中转表和 QA 摘要。</div>
+              <div className="panel-desc">上传待翻译公告，支持 DOCX / TXT / XLSX。完成后下载同格式译文和校对摘要。</div>
               <div className="upload-row">
                 <FileBox label="上传公告源文档（DOCX / TXT / XLSX）" onFile={async (file) => { const artifact = await onUploadAsset(file); if (artifact) setSourceArtifactId(artifact.id) }} />
                 <div className="asset-list">
@@ -365,7 +374,7 @@ export function AnnouncementWizard({
               <div className="workflow-note-grid">
                 <div><strong>约束优先级</strong><span>本次人工编辑 / 项目术语 &gt; 已选语言表 &gt; QA 归档 &gt; 其他归档</span></div>
                 <div><strong>已选语言表</strong><span>{activeConstraintArtifactIds.length} 个</span></div>
-                <div><strong>当前任务</strong><span>{activeTask ? activeTask.title || activeTask.id : '-'}</span></div>
+                <div><strong>当前任务</strong><span>{activeTask ? activeTask.title || '未命名公告' : '-'}</span></div>
               </div>
               <div className="row-actions"><button className="btn btn-primary" disabled={!activeTask || busy} onClick={() => run('inspect-constraints', 3)}>识别语言与约束</button></div>
             </>
@@ -407,13 +416,12 @@ export function AnnouncementWizard({
             <AnnouncementActionStep title="译文反查" step={5} desc="按目标语言应用本次人工编辑、项目术语、已选语言表和译文归档；高优先级约束不会再被旧归档覆盖。" activeTask={activeTask} busy={busy} actionLabel="反查术语译文" onAction={() => run('lookup-translations', 6)} />
           ) : step === 6 ? (
             <>
-              <AnnouncementActionStep title="翻译准备" step={6} desc="按目标语言生成正文分段表和 AI 翻译上下文。正常流程下一步直接点 AI翻译，不需要手动下载过程文件。" activeTask={activeTask} busy={busy} actionLabel="生成翻译准备" onAction={() => run('prepare', 7)} />
-              <div className="muted-empty-card gap-top">译文反查完成后，点击“生成翻译准备”即可进入 AI 翻译前的准备状态。过程文件只用于审计或外部协作。</div>
+              <AnnouncementActionStep title="翻译准备" step={6} desc="整理公告正文、已确认术语和项目参考，完成后进入 AI 翻译。" activeTask={activeTask} busy={busy} actionLabel="生成翻译准备" onAction={() => run('prepare', 7)} />
             </>
           ) : step === 7 ? (
             <>
               <div className="panel-title"><span className="badge">STEP 7</span>AI 翻译</div>
-              <div className="panel-desc">点击后会调用已配置 AI 翻译公告正文。每种语言独立保存进度；失败或刷新后，再点“继续 AI 翻译”会断点续跑。不会使用谷歌机翻或在线机翻聚合器。</div>
+              <div className="panel-desc">使用已配置的模型翻译公告，每种语言分别保存进度。中断后可从已保存的进度继续。</div>
               <div className="translation-language-progress">
                 <div className="section-head">
                   <div>
@@ -434,7 +442,7 @@ export function AnnouncementWizard({
               {announcementProgress ? <TranslationProgressBar progress={announcementProgress} languageLabel={effectiveLanguages.map((lang) => languageSpec(lang).short).join(' / ') || '公告'} /> : null}
               {providerConfigurationReminder ? <div className="warn-line">需要先配置 API：{providerConfigurationReminder}</div> : null}
               {activeTask?.metadata?.reason === 'background_job_interrupted' ? <div className="warn-line">后台翻译曾中断；再点“继续 AI 翻译”会从已完成批次继续，不会全部重跑。</div> : null}
-              {activeTask?.metadata?.reason === 'api_budget_confirmation_required' ? <div className="warn-line">预计 API token 超过提醒阈值；确认后可继续后台翻译。</div> : null}
+              {activeTask?.metadata?.reason === 'api_budget_confirmation_required' ? <div className="warn-line">预计模型用量超过提醒阈值；确认后可继续翻译。</div> : null}
               {announcementProgress?.failed_batch ? <div className="warn-line">当前卡在第 {announcementProgress.failed_batch} 批。先检查 API/格式问题，再点“继续 AI 翻译”；系统会复用已保存批次，避免污染交付文件。</div> : null}
               <div className="workflow-note-grid compact-grid">
                 <div><strong>AI</strong><span>{providerReady ? `${providerLabel(settings)} 已配置` : '未配置 API 密钥'}</span></div>
@@ -447,8 +455,8 @@ export function AnnouncementWizard({
                   onClick={async () => {
                     const needsBudgetConfirm = activeTask?.metadata?.reason === 'api_budget_confirmation_required'
                     const confirmed = needsBudgetConfirm
-                      ? await confirm('该公告翻译预计 API token 用量超过提醒阈值。确认后会从已完成批次继续。是否继续？', {
-                          title: 'API 用量确认',
+                      ? await confirm('该公告翻译预计模型用量超过提醒阈值。确认后会从已完成批次继续。是否继续？', {
+                          title: '模型用量确认',
                           confirmLabel: '继续翻译',
                           cancelLabel: '暂不继续'
                         })
@@ -490,7 +498,7 @@ export function AnnouncementWizard({
             <AnnouncementActionStep
               title="校对回填"
               step={8}
-              desc="按语言校验 ID、顺序、变量、标签、术语、中文残留和格式指纹；系统会先自动修复，未清零的问题会写入 QA 摘要，不再阻塞交付包生成。"
+              desc="检查译文完整性、顺序、变量、标签、术语和原文格式，再回填同格式文件。未修复的问题会写入校对摘要，交付时可一并复核。"
               activeTask={activeTask}
               busy={busy}
               actionLabel="QA 并回填同格式文件"
@@ -568,7 +576,10 @@ export function AnnouncementTermsStep({
   const incomingSignature = announcementTermsSignature(incomingTerms, incomingLanguages)
   const incomingVersion = announcementTermsVersion(activeTask)
   const [baseline, setBaseline] = useState(() => ({ taskScope, version: incomingVersion, signature: incomingSignature, languages: incomingLanguages }))
-  const [draftTerms, setDraftTerms] = useState<AnnouncementTermRow[]>(incomingTerms)
+  // Keep editable term IDs separate from the local identity used by React.
+  const nextTermRowKey = useRef(incomingTerms.length)
+  const [draftRows, setDraftRows] = useState(() => incomingTerms.map((term, rowKey) => ({ rowKey, term })))
+  const draftTerms = useMemo(() => draftRows.map(({ term }) => term), [draftRows])
   const [pending, setPending] = useState(false)
   const pendingRef = useRef(false)
   const [actionError, setActionError] = useState('')
@@ -595,11 +606,11 @@ export function AnnouncementTermsStep({
   const aiCountsText = aiAddedCount || aiReportOnlyCount ? `：补充 ${aiAddedCount} 条，仅报告 ${aiReportOnlyCount} 条` : ''
   const aiStatus = aiSupplement
     ? aiMeta.provider_status === 'provider_response'
-      ? `API 已复查${aiCountsText}`
+      ? `AI 已复查${aiCountsText}`
       : aiMeta.provider_status === 'uploaded_response'
         ? `已导入外部结果${aiCountsText}`
         : aiMeta.provider_status === 'provider_error'
-          ? 'API 失败，已保留本地结果'
+          ? 'AI 复查未完成，已保留本地结果'
           : aiPacketArtifact
             ? '未调用模型，已生成检查包和报告'
             : '默认开启'
@@ -626,7 +637,7 @@ export function AnnouncementTermsStep({
     const terms = announcementTermsFromTask(task)
     const nextLanguages = announcementTermLanguages(task, effectiveLanguages)
     setBaseline({ taskScope, version: announcementTermsVersion(task), signature: announcementTermsSignature(terms, nextLanguages), languages: nextLanguages })
-    setDraftTerms(terms)
+    setDraftRows(terms.map((term) => ({ rowKey: nextTermRowKey.current++, term })))
     setTermsPage(0)
     setActionError('')
   }
@@ -668,33 +679,34 @@ export function AnnouncementTermsStep({
   }
 
   function updateTerm(index: number, patch: Partial<AnnouncementTermRow>) {
-    setDraftTerms((prev) => prev.map((term, termIndex) => termIndex === index ? { ...term, ...patch } : term))
+    setDraftRows((prev) => prev.map((row, termIndex) => termIndex === index ? { ...row, term: { ...row.term, ...patch } } : row))
   }
 
   function updateTranslation(index: number, language: LanguageCode, value: string) {
-    setDraftTerms((prev) => prev.map((term, termIndex) => {
-      if (termIndex !== index) return term
-      return { ...term, translations: { ...(term.translations || {}), [language]: value } }
+    setDraftRows((prev) => prev.map((row, termIndex) => {
+      if (termIndex !== index) return row
+      return { ...row, term: { ...row.term, translations: { ...(row.term.translations || {}), [language]: value } } }
     }))
   }
 
   function addTerm() {
     setTermsPage(Math.floor(draftTerms.length / TERMS_PAGE_SIZE))
-    setDraftTerms((prev) => [...prev, { id: '', source: '', translations: {} }])
+    const rowKey = nextTermRowKey.current++
+    setDraftRows((prev) => [...prev, { rowKey, term: { id: '', source: '', translations: {} } }])
   }
 
   function removeTerm(index: number) {
-    const next = draftTerms.filter((_, termIndex) => termIndex !== index)
+    const next = draftRows.filter((_, termIndex) => termIndex !== index)
     const maxPage = Math.max(0, Math.ceil(next.length / TERMS_PAGE_SIZE) - 1)
     setTermsPage((page) => Math.min(page, maxPage))
-    setDraftTerms(next)
+    setDraftRows(next)
   }
 
   if (!activeTask) {
     return (
       <>
         <div className="panel-title"><span className="badge">STEP 4</span>术语提取</div>
-        <div className="panel-desc">从公告原文中提取本次需要的术语，生成任务内临时术语表；可导出、上传已有提取结果模拟、编辑后保存，不自动写回项目术语库。</div>
+        <div className="panel-desc">提取并核对本次公告术语。修改仅用于当前任务，不会写回项目术语库。</div>
         <div className="warn-line">请先在「公告资料」步骤创建公告任务。</div>
       </>
     )
@@ -703,39 +715,23 @@ export function AnnouncementTermsStep({
   return (
     <>
       <div className="panel-title"><span className="badge">STEP 4</span>术语提取</div>
-      <div className="panel-desc">提取或导入后留在本页核对；有修改时保存并继续，无修改时确认并继续，再进入译文反查。不会写回项目术语库。</div>
-      <div className="announcement-terms-guide">
-        <div>
-          <strong>生成临时公告术语表</strong>
-          <span>先从公告原文提取术语；如果没有命中，也可以手动新增或导入已有结果。</span>
+      <div className="panel-desc">核对本次公告的术语和译法，确认后进入译文反查。修改仅用于当前任务。</div>
+      {!extracted && !hasTerms ? (
+        <div className="announcement-terms-guide">
+          <div>
+            <strong>提取本次公告术语</strong>
+            <span>也可以手动新增，或在下方更多操作中导入已有术语表。</span>
+          </div>
+          <button className="btn btn-primary" disabled={editingBusy || dirty} onClick={extractTerms}>{aiSupplement ? '提取术语并 AI 复查' : '仅本地提取术语'}</button>
         </div>
-        <button className={`btn ${extracted || dirty ? 'btn-ghost' : 'btn-primary'}`} disabled={editingBusy || dirty} onClick={extractTerms}>{aiSupplement ? '提取术语并 AI 复查' : '仅本地提取术语'}</button>
-      </div>
-      <div className="announcement-terms-summary">
-        <div><strong>源格式</strong><span>{activeTask.source_format?.toUpperCase() || '-'}</span></div>
-        <div><strong>目标语言</strong><span>{languageText}</span></div>
-        <div><strong>提取结果</strong><span>{termsResultText}</span></div>
-        <div><strong>AI 复查</strong><span>{aiStatus}</span></div>
-      </div>
+      ) : null}
       {projectNameMissing ? (
         <div className="warn-line">项目名暂无官方译名：不会自动写入术语表，请人工确认后再补充（详见 AI 报告）。</div>
       ) : null}
-      {!hasTerms && extracted ? (
-        <div className="announcement-terms-empty">
-          <div>
-            <strong>没有命中可确认术语</strong>
-            <span>这不是失败。可以手动新增、导入已有结果，或点击“确认并继续”进入译文反查。</span>
-          </div>
-          <div className="row-actions wrap">
-            <button className="btn btn-ghost" disabled={editingBusy} onClick={addTerm}>+ 新增术语</button>
-            <button className="btn btn-ghost" disabled={editingBusy || dirty} onClick={extractTerms}>重新提取</button>
-          </div>
-        </div>
-      ) : null}
       <div className="announcement-terms-editor-head">
         <div>
-          <strong>临时术语表</strong>
-          <span>{dirty ? '有未保存编辑；请先保存，再重新提取或导入。' : hasTerms ? '核对无误后继续；修改仅用于本次公告，不写入项目术语库。' : extracted ? '暂无术语行，可直接确认并继续。' : '请先提取、导入或手动新增术语。'}</span>
+          <strong>临时术语表 · {termsResultText}</strong>
+          <span>{languageText}{dirty ? ' · 有未保存编辑；请先保存，再重新提取或导入。' : ' · 不写回项目术语库'}</span>
         </div>
         <div className="row-actions wrap">
           <button className="btn btn-primary" disabled={editingBusy || conflict || (!extracted && !dirty)} onClick={continueTerms}>{dirty ? '保存并继续' : '确认并继续'}</button>
@@ -746,46 +742,25 @@ export function AnnouncementTermsStep({
       </div>
       {actionError ? <div className="warn-line" role="alert">{actionError}</div> : null}
       {conflict ? <div className="warn-line" role="alert">服务器术语结果已更新，当前编辑已保留。请先核对新结果，避免覆盖其他修改。<button className="btn btn-ghost btn-sm" disabled={editingBusy} onClick={() => acceptTerms(activeTask)}>放弃编辑并载入最新结果</button></div> : null}
-      <details className="asset-list gap-top optional-panel" open={!draftTerms.length || Boolean(aiPacketArtifact || aiReportArtifact)}>
-        <summary>更多操作：导入已有术语 / AI 复查设置 / 审计产物</summary>
-        <fieldset className="announcement-more-grid" disabled={editingBusy || dirty} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-          <div>
-            <FileBoxWithTemplate label="上传已提取术语表（XLSX）" onFile={(file) => { if (!dirty) void perform(() => onImportFile(file)) }} templateKind="announcement-terms" />
-          </div>
-          <div className="asset-list compact-asset-list">
-            <label className="check-row">
-              <input type="checkbox" checked={aiSupplement} onChange={(event) => setAiSupplement(event.target.checked)} />
-              <span>默认启用 AI 漏词复查<em>API 已配置时自动复查；没配置时只生成检查包，不阻断本地提取。</em></span>
-            </label>
-            <div className="row-actions wrap gap-top">
-              {aiPacketArtifact ? <a className="btn btn-ghost btn-sm" href={artifactDownloadHref(aiPacketArtifact)}>下载检查包</a> : null}
-              {aiReportArtifact ? <a className="btn btn-ghost btn-sm" href={artifactDownloadHref(aiReportArtifact)}>下载 AI 报告</a> : null}
-            </div>
-            <div className="gap-top">
-              <FileBox label="上传外部 AI 结果 JSON（可选）" onFile={onUploadAiSupplementResponse} />
-            </div>
-          </div>
-        </fieldset>
-      </details>
       {!draftTerms.length ? (
-        <div className="muted-empty-card gap-top">暂无术语表行。可点击“新增术语”补充，或在“更多操作”里上传 announcement_terms.xlsx。</div>
+        <div className="muted-empty-card gap-top">{extracted ? '本次未命中术语，可以直接确认并继续，也可手动新增或导入已有术语表。' : '提取、导入或手动新增后，术语会显示在这里。'}</div>
       ) : (
         <div className="announcement-terms-table-wrap gap-top">
           <table className="announcement-terms-table">
             <thead>
               <tr>
-                <th>ID</th>
-                <th>CN</th>
+                <th>编号</th>
+                <th>中文</th>
                 {languages.map((language) => <th key={language}>{languageSpec(language).targetHeader}</th>)}
                 <th>命中</th>
                 <th>操作</th>
               </tr>
             </thead>
             <tbody>
-              {draftTerms.slice(termsPage * TERMS_PAGE_SIZE, (termsPage + 1) * TERMS_PAGE_SIZE).map((term, pageIndex) => {
+              {draftRows.slice(termsPage * TERMS_PAGE_SIZE, (termsPage + 1) * TERMS_PAGE_SIZE).map(({ rowKey, term }, pageIndex) => {
                 const index = termsPage * TERMS_PAGE_SIZE + pageIndex
                 return (
-                  <tr key={`${index}-${term.id || ''}`}>
+                  <tr key={rowKey}>
                     <td><input disabled={editingBusy} value={term.id || ''} onChange={(event) => updateTerm(index, { id: event.target.value })} /></td>
                     <td><input disabled={editingBusy} value={term.source || ''} onChange={(event) => updateTerm(index, { source: event.target.value })} /></td>
                     {languages.map((language) => (
@@ -807,6 +782,32 @@ export function AnnouncementTermsStep({
           ) : null}
         </div>
       )}
+      <details className="asset-list gap-top optional-panel announcement-terms-tools">
+        <summary>更多操作：重新提取、导入与 AI 复查</summary>
+        <div className="announcement-terms-summary">
+          <div><strong>源格式</strong><span>{activeTask.source_format?.toUpperCase() || '-'}</span></div>
+          <div><strong>AI 复查</strong><span>{aiStatus}</span></div>
+        </div>
+        <fieldset className="announcement-more-grid" disabled={editingBusy || dirty} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+          <div className="asset-list compact-asset-list">
+            <label className="check-row">
+              <input type="checkbox" checked={aiSupplement} onChange={(event) => setAiSupplement(event.target.checked)} />
+              <span>启用 AI 漏词复查<em>已配置模型时自动复查；未配置时生成检查包，仍可完成本地提取。</em></span>
+            </label>
+            <div className="row-actions wrap gap-top">
+              <button className="btn btn-ghost btn-sm" onClick={extractTerms}>{extracted || hasTerms ? '重新提取术语' : '提取术语'}</button>
+              {aiPacketArtifact ? <a className="btn btn-ghost btn-sm" href={artifactDownloadHref(aiPacketArtifact)}>下载检查包</a> : null}
+              {aiReportArtifact ? <a className="btn btn-ghost btn-sm" href={artifactDownloadHref(aiReportArtifact)}>下载 AI 报告</a> : null}
+            </div>
+            <div className="gap-top">
+              <FileBox label="上传外部 AI 结果 JSON（可选）" onFile={onUploadAiSupplementResponse} />
+            </div>
+          </div>
+          <div>
+            <FileBoxWithTemplate label="上传已提取术语表（XLSX）" onFile={(file) => { if (!dirty) void perform(() => onImportFile(file)) }} templateKind="announcement-terms" />
+          </div>
+        </fieldset>
+      </details>
     </>
   )
 }

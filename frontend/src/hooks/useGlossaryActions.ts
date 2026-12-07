@@ -251,8 +251,8 @@ export function useGlossaryActions(params: UseGlossaryActionsParams) {
     }
   }, [current, termArtifact, selectedLanguage, translationTaskId, glossaryScopeStillCurrent, setBusyForProject, setStatusForProject, refreshProjectSnapshot])
 
-  const addGlossaryTerm = useCallback(async (form: FormData) => {
-    if (!current) return
+  const addGlossaryTerm = useCallback(async (form: FormData): Promise<boolean> => {
+    if (!current) return false
     const projectId = current.id
     try {
       await api(`/api/projects/${projectId}/glossary`, {
@@ -269,11 +269,17 @@ export function useGlossaryActions(params: UseGlossaryActionsParams) {
           confirmed: true
         })
       })
-      await refreshProjectSnapshot(projectId)
-      setStatusForProject(projectId, '词条已新增')
     } catch (error) {
       setStatusForProject(projectId, `词条新增失败：${errorText(error)}`)
+      return false
     }
+    try {
+      const refreshed = await refreshProjectSnapshot(projectId)
+      setStatusForProject(projectId, refreshed ? '词条已新增' : '词条已新增，但列表刷新失败。请刷新查看，不要重复新增。')
+    } catch {
+      setStatusForProject(projectId, '词条已新增，但列表刷新失败。请刷新查看，不要重复新增。')
+    }
+    return true
   }, [current, selectedLanguage, refreshProjectSnapshot, setStatusForProject])
 
   const updateGlossaryTerm = useCallback(async (term: GlossaryTerm, updates: Partial<GlossaryTerm>) => {

@@ -14,7 +14,7 @@ import {
   translationReadinessUserMessage
 } from '../domain/translationFlow'
 import { formalTranslationBlockReason } from '../components/translationWizard/translationGuards'
-import { isQuickTaskRun } from '../domain/quickTaskLifecycle'
+import { isQuickTaskRun, quickTaskQaBlockReason } from '../domain/quickTaskLifecycle'
 import type { ArchiveImportReadbackOptions } from '../domain/archiveImport'
 import { createTranslationTaskId, translationTaskIdOfRun } from '../domain/translationTaskLifecycle'
 import { languageQuery, languageSpec, normalizeLanguageArray, normalizeLanguageCode, type LanguageCode } from '../languages'
@@ -315,9 +315,9 @@ export function useTranslationActions(params: UseTranslationActionsParams) {
       setStatusForProject(projectId, objective === 'qa' ? `快速校对准备中：${languageSpec(language).short}` : `快速翻译准备中：${languageSpec(language).short}`)
     }
     try {
-      const inputName = `${inputArtifact.label || ''} ${inputArtifact.path || ''}`.toLowerCase()
-      if (objective === 'qa' && /\.(txt|md|markdown)(\s|$)/i.test(inputName)) {
-        if (accept()) setStatusForProject(projectId, 'TXT 快速任务目前支持翻译并输出同格式文本；校对请上传已译语言表。')
+      const qaBlockReason = quickTaskQaBlockReason(inputArtifact)
+      if (objective === 'qa' && qaBlockReason) {
+        if (accept()) setStatusForProject(projectId, qaBlockReason)
         return null
       }
       if (objective === 'qa') {
@@ -893,23 +893,34 @@ export function useTranslationActions(params: UseTranslationActionsParams) {
     return artifact
   }
 
-  const addTranslationEntry = useCallback(async (form: FormData) => {
-    if (!current) return
-    await api(`/api/projects/${current.id}/translations`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        entry_key: String(form.get('entry_key') || ''),
-        source: String(form.get('source') || ''),
-        target: String(form.get('target') || ''),
-        language: form.get('language') || selectedLanguage,
-        note: String(form.get('note') || ''),
-        source_type: 'manual'
+  const addTranslationEntry = useCallback(async (form: FormData): Promise<boolean> => {
+    if (!current) return false
+    const projectId = current.id
+    try {
+      await api(`/api/projects/${projectId}/translations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entry_key: String(form.get('entry_key') || ''),
+          source: String(form.get('source') || ''),
+          target: String(form.get('target') || ''),
+          language: form.get('language') || selectedLanguage,
+          note: String(form.get('note') || ''),
+          source_type: 'manual'
+        })
       })
-    })
-    await refreshCurrent()
-    setStatus('译文条目已保存')
-  }, [current, selectedLanguage, refreshCurrent, setStatus])
+    } catch (error) {
+      setStatusForProject(projectId, `译文新增失败：${errorText(error)}`)
+      return false
+    }
+    try {
+      const refreshed = await refreshCurrent(projectId)
+      setStatusForProject(projectId, refreshed ? '译文条目已保存' : '译文条目已保存，但列表刷新失败。请刷新查看，不要重复新增。')
+    } catch {
+      setStatusForProject(projectId, '译文条目已保存，但列表刷新失败。请刷新查看，不要重复新增。')
+    }
+    return true
+  }, [current, selectedLanguage, refreshCurrent, setStatusForProject])
 
   const updateTranslationEntry = useCallback(async (entry: TranslationEntry, updates: Partial<TranslationEntry>) => {
     if (!current) return

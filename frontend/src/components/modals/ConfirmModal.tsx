@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 export type ConfirmDialogTone = 'neutral' | 'warn'
 
@@ -27,11 +27,42 @@ export function ConfirmModal({
   onConfirm,
   onCancel
 }: ConfirmModalProps) {
+  const modalRef = useRef<HTMLDivElement>(null)
+  // Capture the trigger before this render disables a pending queue action.
+  const triggerRef = useRef(document.activeElement)
+  useEffect(() => {
+    modalRef.current?.querySelector<HTMLButtonElement>('button')?.focus()
+    return () => {
+      const trigger = triggerRef.current
+      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus()
+    }
+  }, [])
+
   return (
     <div className="modal-mask show">
-      <div className="modal confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+      <div
+        className="modal confirm-modal" ref={modalRef} role="alertdialog" aria-modal="true"
+        aria-labelledby="confirm-modal-title" aria-describedby="confirm-modal-message"
+        onKeyDown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            if (cancelLabel) onCancel()
+            else onConfirm()
+          } else if (event.key === 'Tab') {
+            const buttons = modalRef.current?.querySelectorAll<HTMLButtonElement>('button:not([disabled])')
+            const first = buttons?.[0]
+            const last = buttons?.[buttons.length - 1]
+            if (first && last && ((event.shiftKey && document.activeElement === first) || (!event.shiftKey && document.activeElement === last))) {
+              event.preventDefault()
+              const next = event.shiftKey ? last : first
+              next.focus()
+            }
+          }
+        }}
+      >
         <h3 id="confirm-modal-title">{title}</h3>
-        <p className="confirm-modal-message" data-testid="confirm-modal-message">{message}</p>
+        <p id="confirm-modal-message" className="confirm-modal-message" data-testid="confirm-modal-message">{message}</p>
         <div className="modal-foot">
           {cancelLabel ? (
             <button type="button" className="btn btn-ghost" data-testid="confirm-modal-cancel" onClick={onCancel}>{cancelLabel}</button>

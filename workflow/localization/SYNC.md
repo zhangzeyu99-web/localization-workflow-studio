@@ -12,6 +12,6 @@
 ## 2026-11-16 本地同步基线
 
 - 维护源提交：`8c4d4b6969f73957951e3d58fb99d9639208cd8c`，从该提交的干净检出同步；未带入维护源其他未提交改动。
-- 已验入口：`scripts/sync_large_text_product_rules.py --check` 零漂移；`backend/tests/test_workflow_rule_sync.py` 和 `test_large_text_productization.py` 校验结构、数量及共享术语规则一致性。
+- 已验入口：`scripts/sync_large_text_product_rules.py --check` 零漂移；`backend/tests/test_workflow_rule_sync.py` 校验结构、数量及共享术语规则一致性。
 - 实际接口验收：`test_workflow_e2e.py` 的英文翻译、公告多语和已有译文 QA；完成任务复用同时校验输入/语言、持久化响应、成功记录及实际成品。输入、响应或成品被修改，以及已生成 raw 文件但未完成验收的重试，均拒绝覆盖与重译并保留文件。
 - 上述为本地集成验收；不包含线上部署、真实模型质量验收或客户任务重跑。

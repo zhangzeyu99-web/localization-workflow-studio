@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { artifactPickerLabel } from '../../domain/artifacts'
+import { artifactFileName, artifactPickerLabel } from '../../domain/artifacts'
 import {
   archiveImportSummaryValue,
   artifactCanBeImported,
@@ -271,7 +271,7 @@ export function ArchiveImportFlow({
       >
         <header className="archive-import-head">
           <div>
-            <span className="archive-import-eyebrow">受控写入 · {kind === 'translations' ? '译文归档' : '确认术语'}</span>
+            <span className="archive-import-eyebrow">{kind === 'translations' ? '译文归档' : '项目术语表'}</span>
             <h3 id="archive-import-title">{title}</h3>
             <p id="archive-import-description">{description}</p>
           </div>
@@ -296,8 +296,8 @@ export function ArchiveImportFlow({
           {state.stage === 'source' ? (
             <section className="archive-import-section" aria-labelledby="archive-source-heading">
               <div className="archive-import-section-head">
-                <div><span>第 1 步</span><h4 id="archive-source-heading">选择可信来源</h4></div>
-                <p>文件只会进入设置阶段，不会自动分析或提交。</p>
+                <div><span>第 1 步</span><h4 id="archive-source-heading">选择要导入的文件</h4></div>
+                <p>上传后先预览差异，确认前不会修改现有内容。</p>
               </div>
               <label className="archive-import-field">
                 <span>选择已有文件</span>
@@ -333,7 +333,7 @@ export function ArchiveImportFlow({
           {state.stage === 'settings' ? (
             <section className="archive-import-section" aria-labelledby="archive-settings-heading">
               <div className="archive-import-section-head">
-                <div><span>第 2 步</span><h4 id="archive-settings-heading">确认作用范围</h4></div>
+                <div><span>第 2 步</span><h4 id="archive-settings-heading">选择语言与更新方式</h4></div>
                 <button type="button" className="btn btn-ghost btn-sm" onClick={flow.showSource}>更换来源</button>
               </div>
               <div className="archive-import-source-line">
@@ -363,19 +363,19 @@ export function ArchiveImportFlow({
                       onClick={() => setMode('snapshot')}
                     >
                       <strong>快照覆盖</strong>
-                      <span>危险范围操作；仅按后端预览停用缺失项。</span>
+                      <span>按本次文件更新所选归档；文件中缺少的旧译文将停用。</span>
                     </button>
                   </div>
                 </fieldset>
               ) : (
-                <div className="archive-import-fixed-mode"><strong>固定为合并更新</strong><span>confirmed_glossary=true；不会执行快照停用。</span></div>
+                <div className="archive-import-fixed-mode"><strong>合并到现有术语表</strong><span>新增或更新匹配术语；不会因本次文件缺行而移除已有术语。</span></div>
               )}
 
               {kind === 'translations' ? (
                 <label className="archive-import-field">
-                  <span>{state.settings.mode === 'snapshot' ? '覆盖数据集' : '数据集归属'}</span>
+                  <span>{state.settings.mode === 'snapshot' ? '要覆盖的归档范围' : '导入到哪组归档'}</span>
                   <select
-                    aria-label={state.settings.mode === 'snapshot' ? '覆盖数据集' : '数据集归属'}
+                    aria-label={state.settings.mode === 'snapshot' ? '要覆盖的归档范围' : '导入到哪组归档'}
                     value={state.settings.datasetKey ? JSON.stringify([state.settings.datasetKey, state.settings.sheet]) : ''}
                     onChange={(event) => {
                       const dataset = datasets.find((item) => item.value === event.target.value)
@@ -384,10 +384,10 @@ export function ArchiveImportFlow({
                         : { datasetKey: '' })
                     }}
                   >
-                    <option value="">{state.settings.mode === 'snapshot' ? '请选择后端识别的既有数据集' : '自动判断（匹配既有则更新，否则新建数据集）'}</option>
+                    <option value="">{state.settings.mode === 'snapshot' ? '请选择已有归档范围' : '自动匹配已有归档，未匹配则新增'}</option>
                     {datasets.map((dataset) => <option key={dataset.value} value={dataset.value}>{dataset.key}{dataset.sheet ? ` · ${sheetLabel(dataset.sheet)}` : ''}</option>)}
                   </select>
-                  {flow.lineagesLoading ? <small>正在读取既有数据集…</small> : null}
+                  {flow.lineagesLoading ? <small>正在读取已有归档…</small> : null}
                   {flow.lineagesError ? <small role="alert">{flow.lineagesError}</small> : null}
                 </label>
               ) : null}
@@ -436,8 +436,8 @@ export function ArchiveImportFlow({
               <details className="archive-import-advanced">
                 <summary>高级列映射（留空自动识别）</summary>
                 <div className="archive-import-column-grid">
-                  <label><span>{kind === 'glossary' ? '术语 ID 列' : 'ID 列'}</span><input value={state.settings.idColumn} onChange={(event) => flow.updateSettings({ idColumn: event.target.value })} /></label>
-                  <label><span>CN 源文列</span><input value={state.settings.sourceColumn} onChange={(event) => flow.updateSettings({ sourceColumn: event.target.value })} /></label>
+                  <label><span>{kind === 'glossary' ? '术语编号列' : '编号列'}</span><input value={state.settings.idColumn} onChange={(event) => flow.updateSettings({ idColumn: event.target.value })} /></label>
+                  <label><span>中文原文列</span><input value={state.settings.sourceColumn} onChange={(event) => flow.updateSettings({ sourceColumn: event.target.value })} /></label>
                   <label><span>目标译文列</span><input value={state.settings.targetColumn} onChange={(event) => flow.updateSettings({ targetColumn: event.target.value })} /></label>
                   {kind === 'glossary' ? <label><span>分类列</span><input value={state.settings.categoryColumn} onChange={(event) => flow.updateSettings({ categoryColumn: event.target.value })} /></label> : null}
                   <label><span>备注列</span><input value={state.settings.noteColumn} onChange={(event) => flow.updateSettings({ noteColumn: event.target.value })} /></label>
@@ -451,7 +451,7 @@ export function ArchiveImportFlow({
               <div className="archive-import-section-head">
                 <div><span>第 3 步</span><h4 id="archive-preview-heading">核对真实差异</h4></div>
                 <div className="archive-import-preview-scope">
-                  {state.preview.dataset_key || '新数据集'} · {sheetLabel(state.preview.sheet)} · {state.preview.languages.map((language) => languageSpec(language).short).join('/')}
+                  {state.artifact ? artifactFileName(state.artifact) : '当前文件'} · {sheetLabel(state.preview.sheet)} · {state.preview.languages.map((language) => languageSpec(language).short).join('/')}
                 </div>
               </div>
               <div className="archive-import-summary-grid" style={kind === 'glossary' ? { gridTemplateColumns: `repeat(${visibleSummaryFields.length}, minmax(0, 1fr))` } : undefined}>
@@ -465,8 +465,8 @@ export function ArchiveImportFlow({
               {kind === 'glossary' ? <div className="archive-import-count-note">新增、更新、跳过按各语种译文计数；忽略按原表行计数。{archiveImportSummaryValue(state.preview.summary, 'conflict_records') > 0 ? ` 当前冲突涉及 ${archiveImportSummaryValue(state.preview.summary, 'conflict_records')} 条译文。` : ''}</div> : null}
               {state.settings.mode === 'snapshot' ? (
                 <div className="archive-import-snapshot-warning">
-                  <strong>快照范围：{state.preview.dataset_key} · {sheetLabel(state.preview.sheet)}</strong>
-                  <span>将停用 {archiveImportSummaryValue(state.preview.summary, 'deactivate')} 条当前数据集内、但本次文件缺失的译文。</span>
+                  <strong>覆盖范围：{sheetLabel(state.preview.sheet)} · {state.preview.languages.map((language) => languageSpec(language).short).join(' / ')}</strong>
+                  <span>将停用 {archiveImportSummaryValue(state.preview.summary, 'deactivate')} 条所选归档中、本次文件未包含的译文。</span>
                 </div>
               ) : null}
               {kind === 'glossary' && conflictGroups.length ? <section className="archive-import-resolution" aria-label="逐条处理术语冲突">
@@ -501,7 +501,7 @@ export function ArchiveImportFlow({
               {(!conflictGroups.length || kind !== 'glossary') && (state.preview.conflicts.length || !state.preview.can_commit) ? (
                 <div className="archive-import-conflicts" role="alert">
                   <strong>当前预览不能提交</strong>
-                  {(state.preview.conflicts.length ? state.preview.conflicts : [{ message: '后端判定 can_commit=false，请修正设置后重新分析。' }]).map((conflict, index) => (
+                  {(state.preview.conflicts.length ? state.preview.conflicts : [{ message: '当前导入未通过检查，请修正设置后重新分析。' }]).map((conflict, index) => (
                     <span key={`${conflict.code || 'blocked'}-${index}`}>{conflict.message || conflict.code || '未知冲突'}{conflict.source ? ` · ${conflict.source}` : ''}</span>
                   ))}
                 </div>
@@ -519,7 +519,7 @@ export function ArchiveImportFlow({
               {state.preview.changes.length ? (
                 <div className="archive-import-change-table">
                   <table>
-                    <thead><tr><th>动作</th><th>语言</th><th>ID</th><th>CN</th><th>目标文本</th></tr></thead>
+                    <thead><tr><th>动作</th><th>语言</th><th>编号</th><th>中文</th><th>译文</th></tr></thead>
                     <tbody>
                       {state.preview.changes.slice(0, 20).map((change, index) => (
                         <tr key={`${change.ordinal || index}-${change.language || ''}`}>
@@ -533,19 +533,22 @@ export function ArchiveImportFlow({
                     </tbody>
                   </table>
                 </div>
-              ) : <div className="archive-import-no-samples">后端未返回差异样例；上方汇总仍是本次提交依据。</div>}
+              ) : <div className="archive-import-no-samples">暂无逐条差异预览，请核对上方汇总。</div>}
+              <details className="archive-import-advanced">
+                <summary>查看导入记录</summary>
+                <dl><div><dt>批次编号</dt><dd>{state.preview.batch_id}</dd></div><div><dt>归档标识</dt><dd>{state.preview.dataset_key || '-'}</dd></div></dl>
+              </details>
             </section>
           ) : null}
 
           {state.stage === 'success' && state.result ? (
             <section className="archive-import-section archive-import-success" aria-labelledby="archive-success-heading">
               <div className="archive-import-success-mark" aria-hidden="true">✓</div>
-              <div><span>第 4 步</span><h4 id="archive-success-heading">{state.readbackWarning ? '提交成功，读回待确认' : '导入已提交并读回'}</h4></div>
+              <div><span>第 4 步</span><h4 id="archive-success-heading">{state.readbackWarning ? '已导入，结果待核验' : '导入完成，已核验保存结果'}</h4></div>
               <dl>
-                <div><dt>批次 ID</dt><dd>{state.result.batch_id}</dd></div>
-                <div><dt>数据集</dt><dd>{state.result.dataset_key || state.preview?.dataset_key || '-'}</dd></div>
+                <div><dt>来源文件</dt><dd>{state.artifact ? artifactFileName(state.artifact) : '当前文件'}</dd></div>
                 <div><dt>语言</dt><dd>{(state.result.languages || state.preview?.languages || []).map((language) => languageSpec(language).short).join(' / ') || '-'}</dd></div>
-                <div><dt>写入变化</dt><dd>{state.result.changed_count ?? (archiveImportSummaryValue(state.result.summary, 'insert') + archiveImportSummaryValue(state.result.summary, 'update'))}</dd></div>
+                <div><dt>本次变更</dt><dd>{state.result.changed_count ?? (archiveImportSummaryValue(state.result.summary, 'insert') + archiveImportSummaryValue(state.result.summary, 'update'))}</dd></div>
               </dl>
               <div className="archive-import-summary-grid compact" style={kind === 'glossary' ? { gridTemplateColumns: `repeat(${visibleSummaryFields.length}, minmax(0, 1fr))` } : undefined}>
                 {visibleSummaryFields.map((field) => (
@@ -562,8 +565,12 @@ export function ArchiveImportFlow({
               {kind === 'glossary' ? <div className="info-line" role="status">
                 {pendingReviewError ? <><span>待复核数量读取失败，导入已提交。</span><button type="button" className="btn btn-sm" onClick={() => setPendingReviewRetry((value) => value + 1)}>重试读取待复核数量</button></>
                   : pendingReviewCount === null ? '正在核对待复核数量…'
-                    : pendingReviewCount > 0 ? `本批次 ${pendingReviewCount} 条语言记录待复核；确认前不参与术语匹配或导出。` : '本批次暂无待复核术语。'}
+                    : pendingReviewCount > 0 ? `本次导入有 ${pendingReviewCount} 条译文待复核；确认前不参与术语匹配或导出。` : '本次导入暂无待复核术语。'}
               </div> : null}
+              <details className="archive-import-advanced">
+                <summary>查看导入记录</summary>
+                <dl><div><dt>批次编号</dt><dd>{state.result.batch_id}</dd></div><div><dt>归档标识</dt><dd>{state.result.dataset_key || state.preview?.dataset_key || '-'}</dd></div></dl>
+              </details>
             </section>
           ) : null}
         </div>
@@ -579,7 +586,7 @@ export function ArchiveImportFlow({
           <div className="archive-import-primary-actions">
             {state.stage === 'success' ? (
               <>
-                {state.readbackWarning ? <button type="button" className="btn btn-ghost" disabled={Boolean(state.busy)} onClick={() => void flow.retryReadback()}>重试读回</button> : null}
+                {state.readbackWarning ? <button type="button" className="btn btn-ghost" disabled={Boolean(state.busy)} onClick={() => void flow.retryReadback()}>重新核验保存结果</button> : null}
                 {kind === 'glossary' && (pendingReviewCount || pendingReviewError) && onReviewPending ? <>
                   <button type="button" className="btn btn-ghost" onClick={closeDialog}>稍后处理</button>
                   <button type="button" className="btn btn-primary" onClick={() => { flow.close(); onReviewPending() }}>查看待复核术语</button>
@@ -614,11 +621,12 @@ export function ArchiveImportFlow({
         {snapshotConfirmOpen ? (
           <div className="archive-import-confirm-mask">
             <div ref={snapshotConfirmRef} className="archive-import-confirm" role="alertdialog" aria-modal="true" aria-labelledby="archive-snapshot-confirm-title">
-              <span>危险范围操作</span>
-              <h4 id="archive-snapshot-confirm-title">确认覆盖数据集 {state.preview?.dataset_key}</h4>
+              <span>将更新已有归档</span>
+              <h4 id="archive-snapshot-confirm-title">确认覆盖所选归档</h4>
               <p>
-                作用范围：{state.preview?.sheet || '自动工作表'} · {(state.preview?.languages || []).map((language) => languageSpec(language).short).join('/') || '-'}。后端预览将停用 {archiveImportSummaryValue(state.preview?.summary, 'deactivate')} 条缺失记录；此确认只对当前 token 有效。
+                作用范围：{state.preview?.sheet || '自动工作表'} · {(state.preview?.languages || []).map((language) => languageSpec(language).short).join('/') || '-'}。将停用 {archiveImportSummaryValue(state.preview?.summary, 'deactivate')} 条本次文件未包含的旧译文；修改导入设置后需要重新预览并确认。
               </p>
+              <details><summary>查看归档标识</summary><p>{state.preview?.dataset_key}</p></details>
               <div className="row-actions">
                 <button type="button" className="btn btn-ghost" onClick={closeSnapshotConfirm}>取消</button>
                 <button type="button" className="btn btn-danger" autoFocus onClick={() => { setSnapshotConfirmOpen(false); void flow.commit() }}>确认覆盖并提交</button>

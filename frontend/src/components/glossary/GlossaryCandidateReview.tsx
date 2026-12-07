@@ -149,6 +149,13 @@ function GlossaryCandidateReviewRow({
     setEditing(false)
   }, [candidate.id, candidate.term_key, candidate.source, candidate.target, candidate.category, candidate.note])
 
+  async function save(confirmAfter: boolean) {
+    const updated = await onUpdateCandidate(candidate, draft)
+    if (updated === false) return
+    setEditing(false)
+    if (confirmAfter && draft.target.trim()) await onResolveCandidates(batchId, [candidate], 'accept')
+  }
+
   function cancelEditing() {
     setDraft({
       term_key: candidate.term_key || '',
@@ -158,13 +165,6 @@ function GlossaryCandidateReviewRow({
       note: normalizeGlossaryNote(candidate.note),
     })
     setEditing(false)
-  }
-
-  async function save(confirmAfter: boolean) {
-    const updated = await onUpdateCandidate(candidate, draft)
-    if (updated === false) return
-    setEditing(false)
-    if (confirmAfter && draft.target.trim()) await onResolveCandidates(batchId, [candidate], 'accept')
   }
 
   function cell(key: keyof typeof draft) {

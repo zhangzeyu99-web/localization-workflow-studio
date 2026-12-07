@@ -112,7 +112,7 @@ export function useAnnouncementActions(params: UseAnnouncementActionsParams) {
     beginAnnouncementSession(task.id)
     const session = captureAnnouncementSession(task.id)
     setBusyForProject(projectId, true)
-    setStatus(`正在取消公告任务“${task.title || task.id}”...`)
+    setStatus(`正在取消公告任务“${task.title || '未命名公告'}”...`)
     try {
       await api(`/api/announcement-tasks/${task.id}/cancel`, { method: 'POST' })
       if (!isCurrentAnnouncementSession(session)) return
@@ -120,7 +120,7 @@ export function useAnnouncementActions(params: UseAnnouncementActionsParams) {
       if (!isCurrentAnnouncementSession(session)) return
       longPressTriggeredAnnouncementTaskId.current = ''
       setAnnouncementCancelTarget(null)
-      setStatus(`公告任务“${task.title || task.id}”已取消`)
+      setStatus(`公告任务“${task.title || '未命名公告'}”已取消`)
       setBusyForProject(projectId, false)
       beginAnnouncementSession('')
     } catch (error) {
@@ -183,7 +183,7 @@ export function useAnnouncementActions(params: UseAnnouncementActionsParams) {
       })
       await refreshCurrent()
       if (!isCurrentAnnouncementSession(session)) return null
-      openAnnouncementTask(task, `公告任务已创建：${task.title || task.id}`)
+      openAnnouncementTask(task, `公告任务已创建：${task.title || '未命名公告'}`)
       return task
     } catch (error) {
       const conflictTaskId = unfinishedAnnouncementConflictTaskId(error)
@@ -192,7 +192,7 @@ export function useAnnouncementActions(params: UseAnnouncementActionsParams) {
         if (!isCurrentAnnouncementSession(session)) return null
         const existingTask = (loaded?.announcement_tasks || []).find((task) => task.id === conflictTaskId) || null
         if (existingTask) {
-          openAnnouncementTask(existingTask, `已打开现有公告任务：${existingTask.title || existingTask.id}`)
+          openAnnouncementTask(existingTask, `已打开现有公告任务：${existingTask.title || '未命名公告'}`)
           return existingTask
         }
       }

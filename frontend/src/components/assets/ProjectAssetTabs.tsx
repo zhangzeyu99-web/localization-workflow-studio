@@ -25,6 +25,22 @@ type GlossaryWideDraft = {
   targets: Record<LanguageCode, string>
 }
 
+type AssetSaveResult = 'saved' | 'conflict' | 'failed'
+type GlossaryLatestRow = { row: WideGlossaryRow | null; revision: string }
+
+function glossaryRowDraft(row: WideGlossaryRow): GlossaryWideDraft {
+  return {
+    term_key: row.term_key || '',
+    source: row.source || '',
+    category: row.category || '',
+    note: row.note || '',
+    targets: supportedLanguages.reduce((targets, language) => {
+      targets[language.code] = row.translations[language.code]?.target || ''
+      return targets
+    }, {} as Record<LanguageCode, string>),
+  }
+}
+
 type TranslationWideDraft = {
   entry_key: string
   source: string
@@ -32,7 +48,6 @@ type TranslationWideDraft = {
   targets: Record<LanguageCode, string>
 }
 
-type AssetSaveResult = 'saved' | 'conflict' | 'failed'
 type TranslationLatestRow = { row: WideTranslationRow | null; revision: string }
 
 function translationRowDraft(row: WideTranslationRow): TranslationWideDraft {
@@ -96,7 +111,7 @@ export function WideTableLanguageControls({
   const selected = new Set(selectedLanguages)
   return (
     <div className="wide-table-language-controls">
-      <span>展示语言：</span>
+      <span>EN 始终显示；其他语言：</span>
       {availableLanguages.map((code) => {
         const lang = languageSpec(code)
         return (
@@ -164,12 +179,9 @@ export function WideTablePager({
 function GlossaryTabImpl({
   project,
   termArtifact,
-  setTermArtifact,
   glossaryPreview,
   busy,
   status,
-  onUploadTerm,
-  onGlossaryPreview,
   onGlossaryImport,
   onAddTerm,
   onUpdateTerm,
@@ -187,7 +199,7 @@ function GlossaryTabImpl({
   onUploadTerm: (file: File) => void
   onGlossaryPreview: () => void
   onGlossaryImport: (options?: ArchiveImportReadbackOptions) => void | Promise<boolean>
-  onAddTerm: (form: FormData) => void
+  onAddTerm: (form: FormData) => Promise<boolean>
   onUpdateTerm: (term: GlossaryTerm, updates: Partial<GlossaryTerm>) => Promise<void>
   onDeleteTerm: (term: GlossaryTerm) => Promise<boolean>
   selectedLanguage: LanguageCode
@@ -197,6 +209,9 @@ function GlossaryTabImpl({
   const { can } = useAuth()
   const canCurate = can(ASSETS_CURATE)
   const [toolsOpen, setToolsOpen] = useState(false)
+  const [exportOpen, setExportOpen] = useState(false)
+  const [confirmedImportOpen, setConfirmedImportOpen] = useState(false)
+  const confirmedImportTriggerRef = useRef<HTMLButtonElement | null>(null)
   const [reviewFilter, setReviewFilter] = useState<'confirmed' | 'pending'>('confirmed')
   const [pendingCount, setPendingCount] = useState<number | null>(null)
   const [pendingRevision, setPendingRevision] = useState(0)
@@ -207,6 +222,9 @@ function GlossaryTabImpl({
   const [unfilteredTotal, setUnfilteredTotal] = useState(0)
   const [mutationStatus, setMutationStatus] = useState('')
   const [mutationError, setMutationError] = useState('')
+  const [manualAddPending, setManualAddPending] = useState(false)
+  const [manualAddError, setManualAddError] = useState('')
+  const manualAddRequestRef = useRef<object | null>(null)
   const lang = languageSpec(selectedLanguage)
   const requestedLanguages = supportedLanguages
     .map((language) => language.code)
@@ -240,12 +258,18 @@ function GlossaryTabImpl({
   }, [project.id, pendingRevision])
 
   useEffect(() => {
+    setToolsOpen(false)
+    setExportOpen(false)
+    setConfirmedImportOpen(false)
     setSearchQuery('')
     setDisplayLanguages([])
     setPage(1)
     setUnfilteredTotal(0)
     setMutationStatus('')
     setMutationError('')
+    setManualAddPending(false)
+    setManualAddError('')
+    manualAddRequestRef.current = null
     setReviewFilter('confirmed')
     setPendingCount(null)
     setPendingEditing(false)
@@ -256,6 +280,42 @@ function GlossaryTabImpl({
     setPage(1)
     assetRows.refresh()
     setPendingRevision((value) => value + 1)
+  }
+
+  async function addManualTerm(form: HTMLFormElement) {
+    if (manualAddRequestRef.current) return
+    const request = {}
+    const data = new FormData(form)
+    manualAddRequestRef.current = request
+    setManualAddPending(true)
+    setManualAddError('')
+    try {
+      const saved = await onAddTerm(data)
+      if (manualAddRequestRef.current !== request || !form.isConnected) return
+      if (!saved) {
+        setManualAddError('词条新增失败，输入已保留，可修改后重试。')
+        return
+      }
+      form.reset()
+      refreshAssets()
+    } catch (error) {
+      if (manualAddRequestRef.current === request && form.isConnected) setManualAddError(`词条新增失败：${errorText(error)} 输入已保留。`)
+    } finally {
+      if (manualAddRequestRef.current === request) {
+        manualAddRequestRef.current = null
+        setManualAddPending(false)
+      }
+    }
+  }
+
+  function openConfirmedImport(event: React.MouseEvent<HTMLButtonElement>) {
+    confirmedImportTriggerRef.current = event.currentTarget
+    setConfirmedImportOpen(true)
+  }
+
+  function closeConfirmedImport() {
+    setConfirmedImportOpen(false)
+    requestAnimationFrame(() => confirmedImportTriggerRef.current?.focus())
   }
 
   function toggleDisplayLanguage(code: LanguageCode) {
@@ -301,7 +361,25 @@ function GlossaryTabImpl({
     }
   }
 
-  async function saveWideRow(row: WideGlossaryRow, draft: GlossaryWideDraft, targetLanguages: LanguageCode[]): Promise<boolean> {
+  async function loadLatestGlossaryRow(row: WideGlossaryRow): Promise<GlossaryLatestRow> {
+    const query = new URLSearchParams({ q: row.source, page_size: '200', languages: supportedLanguages.map((language) => language.code).join(',') })
+    let latestRevision = ''
+    for (let currentPage = 1, totalPages = 1; currentPage <= totalPages; currentPage += 1) {
+      query.set('page', String(currentPage))
+      const latest = await api<{ rows: WideGlossaryRow[]; revision: string; total_pages: number }>(
+        `/api/projects/${project.id}/glossary/wide?${query.toString()}`,
+        undefined,
+        '读取术语最新内容',
+      )
+      const latestRow = latest.rows.find((item) => item.source_key === row.source_key)
+      if (latestRow) return { row: latestRow, revision: latest.revision }
+      latestRevision = latest.revision
+      totalPages = latest.total_pages
+    }
+    return { row: null, revision: latestRevision }
+  }
+
+  async function saveWideRow(row: WideGlossaryRow, draft: GlossaryWideDraft, targetLanguages: LanguageCode[], expectedRevision: string): Promise<AssetSaveResult> {
     setMutationStatus('')
     setMutationError('')
     const targets = targetLanguages.reduce<Record<string, string>>((result, language) => {
@@ -315,7 +393,7 @@ function GlossaryTabImpl({
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            expected_revision: assetRows.revision,
+            expected_revision: expectedRevision,
             shared: { term_key: draft.term_key, source: draft.source, category: draft.category, note: draft.note },
             targets,
           }),
@@ -324,15 +402,14 @@ function GlossaryTabImpl({
       )
       refreshAssets()
       setMutationStatus('词条已保存')
-      return true
+      return 'saved'
     } catch (error) {
       if (isArchiveRevisionConflict(error)) {
-        refreshAssets()
-        setMutationError('归档内容已变化，已刷新列表；请重新编辑后保存。')
+        return 'conflict'
       } else {
         setMutationError(`保存术语失败：${errorText(error)}`)
       }
-      return false
+      return 'failed'
     }
   }
 
@@ -340,9 +417,18 @@ function GlossaryTabImpl({
     <>
       <div className="card">
         <div className="card-title">
-          <div className="left">项目术语表（已确认 {reviewFilter === 'confirmed' && searchQuery.trim() ? assetRows.totalRows : unfilteredTotal} 个 CN 概念）</div>
-          <button type="button" className="btn btn-ghost btn-sm" disabled={pendingEditing} onClick={() => setToolsOpen((value) => !value)}>{toolsOpen ? '收起导入/导出' : '导入 / 生成 / 导出'}</button>
+          <div className="left">项目术语表（已确认 {reviewFilter === 'confirmed' && searchQuery.trim() ? assetRows.totalRows : unfilteredTotal} 条术语）</div>
+          <div className="row-actions compact-actions glossary-primary-actions">
+            {canCurate ? <button type="button" className="btn btn-primary btn-sm" disabled={busy || pendingEditing} onClick={openConfirmedImport}>导入术语表</button> : null}
+            <a className="btn btn-ghost btn-sm" href={`/api/projects/${project.id}/glossary/export?format=xlsx`} title="导出当前项目全部已确认术语">导出 XLSX</a>
+            <button type="button" className="btn btn-ghost btn-sm" aria-expanded={exportOpen} onClick={() => setExportOpen((value) => !value)}>{exportOpen ? '收起其他格式' : '其他格式'}</button>
+          </div>
         </div>
+        {exportOpen ? <div className="row-actions glossary-export-options">
+          <span className="muted-inline">导出全部已确认术语：</span>
+          <a className="btn btn-ghost btn-sm" href={`/api/projects/${project.id}/glossary/export?format=csv`}>CSV</a>
+          <a className="btn btn-ghost btn-sm" href={`/api/projects/${project.id}/glossary/export?format=json`}>JSON</a>
+        </div> : null}
         <div className="row-actions" role="group" aria-label="术语复核筛选">
           <button type="button" className={reviewFilter === 'confirmed' ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'} disabled={pendingEditing} aria-pressed={reviewFilter === 'confirmed'} onClick={() => setReviewFilter('confirmed')}>已确认</button>
           <button type="button" className={reviewFilter === 'pending' ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'} aria-pressed={reviewFilter === 'pending'} onClick={() => setReviewFilter('pending')}>待复核{pendingCount === null ? '' : `（${pendingCount}）`}</button>
@@ -353,50 +439,37 @@ function GlossaryTabImpl({
           onChange={(value) => { setSearchQuery(value); setPage(1) }}
           totalRows={unfilteredTotal}
           filteredRows={assetRows.totalRows}
-          placeholder="强匹配搜索 ID / CN / 译文 / 分类 / 备注"
+          placeholder="搜索编号、中文、译文、分类或备注"
         /> : null}
-        {toolsOpen && !pendingEditing ? (
-          <GlossaryToolsPanel
-            project={project}
-            termArtifact={termArtifact}
-            setTermArtifact={setTermArtifact}
-            busy={busy}
-            canCurate={canCurate}
-            onUploadTerm={onUploadTerm}
-            onGlossaryPreview={onGlossaryPreview}
-            onGlossaryImport={onGlossaryImport}
-            selectedLanguage={selectedLanguage}
-            setSelectedLanguage={setSelectedLanguage}
-            onAssetChanged={refreshAssets}
-            onReviewPending={() => { setReviewFilter('pending'); setToolsOpen(false); setPendingRevision((value) => value + 1) }}
-          />
-        ) : null}
         <ActionStatus status={mutationStatus || status} busy={busy} />
         {reviewFilter === 'pending' ? <PendingGlossaryReview key={project.id} projectId={project.id} canCurate={canCurate} refreshVersion={pendingRevision} onEditingChange={setPendingEditing} onConfirmed={refreshAssets} /> : <>
         {assetRows.loading ? <div className="muted-left" role="status">正在读取项目术语…</div> : null}
         {assetRows.error ? <div className="info-line warn" role="alert">术语读取失败：{assetRows.error}</div> : null}
         {mutationError ? <div className="info-line warn" role="alert">{mutationError}</div> : null}
-        {toolsOpen && glossaryPreview.length ? <GlossaryPreview rows={glossaryPreview} selectedLanguage={selectedLanguage} /> : null}
         {canCurate ? (
           <details className="manual-maintenance" data-testid="manual-glossary-tools">
             <summary>手动新增 / 多语言维护</summary>
-            <form className="glossary-form" onSubmit={(event) => {
+            <form key={project.id} className="manual-add-form" aria-busy={manualAddPending} onSubmit={(event) => {
               event.preventDefault()
-              const form = event.currentTarget
-              void Promise.resolve(onAddTerm(new FormData(form))).then(() => { form.reset(); refreshAssets() })
+              void addManualTerm(event.currentTarget)
             }}>
-              <input name="term_key" placeholder="ID" />
-              <input name="source" placeholder="CN" required />
-              <input name="target" placeholder={lang.targetHeader} />
-              <input name="category" placeholder="分类" />
-              <input name="note" placeholder="备注" />
-              <input name="language" type="hidden" value={selectedLanguage} />
-              <button className="btn btn-primary btn-sm">+ 新增 {lang.short}</button>
+              <fieldset className="manual-add-fields" disabled={manualAddPending}>
+                <div className="glossary-form">
+                  <input name="term_key" placeholder="编号（可选）" />
+                  <input name="source" placeholder="中文术语" required />
+                  <input name="target" placeholder={lang.targetHeader} />
+                  <input name="category" placeholder="分类" />
+                  <input name="note" placeholder="备注" />
+                  <input name="language" type="hidden" value={selectedLanguage} />
+                  <button className="btn btn-primary btn-sm">{manualAddPending ? '正在新增…' : `+ 新增 ${lang.short}`}</button>
+                </div>
+                <div className="language-inline-select">
+                  <span>新增 / 生成语言：</span>
+                  <LanguageSelector selectedLanguage={selectedLanguage} setSelectedLanguage={setSelectedLanguage} />
+                </div>
+              </fieldset>
+              {manualAddError ? <div className="info-line warn" role="alert">{status.startsWith('词条新增失败：') ? `${status} 输入已保留。` : manualAddError}</div> : null}
             </form>
-            <div className="language-inline-select">
-              <span>新增 / 生成语言：</span>
-              <LanguageSelector selectedLanguage={selectedLanguage} setSelectedLanguage={setSelectedLanguage} />
-            </div>
           </details>
         ) : null}
         <WideTableLanguageControls
@@ -409,8 +482,8 @@ function GlossaryTabImpl({
           <table className="glossary-table glossary-wide-table">
             <thead>
               <tr>
-                <th>ID</th>
-                <th>CN</th>
+                <th>编号</th>
+                <th>中文</th>
                 {visibleLanguages.map((code) => {
                   const spec = languageSpec(code)
                   return (
@@ -429,10 +502,12 @@ function GlossaryTabImpl({
                 <WideGlossaryTermRow
                   key={row.source_key}
                   row={row}
+                  revision={assetRows.revision}
                   visibleLanguages={visibleLanguages}
                   canCurate={canCurate}
                   selectedLanguage={selectedLanguage}
                   onSave={saveWideRow}
+                  onLoadLatest={loadLatestGlossaryRow}
                   onDeleteTerm={onDeleteTerm}
                   onDeleteAll={deleteAllLanguages}
                   onChanged={refreshAssets}
@@ -444,8 +519,30 @@ function GlossaryTabImpl({
           </table>
         </div>
         <WideTablePager testIdPrefix="glossary" page={page} totalRows={assetRows.totalRows} onPageChange={setPage} />
+        {canCurate ? <details className="manual-maintenance glossary-candidate-tools" open={toolsOpen} onToggle={(event) => setToolsOpen(event.currentTarget.open)}>
+          <summary>从完整语言表提取术语候选</summary>
+          {toolsOpen ? <>
+            <GlossaryToolsPanel
+              project={project}
+              canCurate={canCurate}
+              onGlossaryImport={onGlossaryImport}
+              selectedLanguage={selectedLanguage}
+              onAssetChanged={refreshAssets}
+            />
+            {glossaryPreview.length ? <GlossaryPreview rows={glossaryPreview} selectedLanguage={selectedLanguage} /> : null}
+          </> : null}
+        </details> : null}
         </>}
       </div>
+      {confirmedImportOpen && canCurate ? <ArchiveImportFlow
+        project={project}
+        kind="glossary"
+        defaultLanguage={selectedLanguage}
+        initialArtifact={termArtifact}
+        onReadback={async (readbackProject) => { await onGlossaryImport({ readbackOnly: true, readbackProject }); refreshAssets() }}
+        onClose={closeConfirmedImport}
+        onReviewPending={() => { setConfirmedImportOpen(false); setReviewFilter('pending'); setPendingRevision((value) => value + 1) }}
+      /> : null}
     </>
   )
 }
@@ -454,30 +551,18 @@ export const GlossaryTab = React.memo(GlossaryTabImpl)
 
 export function GlossaryToolsPanel({
   project,
-  termArtifact,
-  busy,
   canCurate = true,
   onGlossaryImport,
   selectedLanguage,
   onAssetChanged,
-  onReviewPending,
 }: {
   project: Project
-  termArtifact: Artifact | null
-  setTermArtifact: (artifact: Artifact | null) => void
-  busy: boolean
   canCurate?: boolean
-  onUploadTerm: (file: File) => void
-  onGlossaryPreview: () => void
   onGlossaryImport: (options?: ArchiveImportReadbackOptions) => void | Promise<boolean>
   selectedLanguage: LanguageCode
-  setSelectedLanguage: (language: LanguageCode) => void
   onAssetChanged: () => void
-  onReviewPending?: () => void
 }) {
-  const [confirmedImportOpen, setConfirmedImportOpen] = useState(false)
   const [candidateLanguage, setCandidateLanguage] = useState<LanguageCode>(selectedLanguage)
-  const confirmedImportTriggerRef = useRef<HTMLButtonElement | null>(null)
   const candidateFlow = useProjectGlossaryCandidates({
     project,
     language: candidateLanguage,
@@ -491,27 +576,8 @@ export function GlossaryToolsPanel({
     ? [candidateFlow.artifact, ...storedCandidateSources]
     : storedCandidateSources
 
-  function openConfirmedImport(event: React.MouseEvent<HTMLButtonElement>) {
-    confirmedImportTriggerRef.current = event.currentTarget
-    setConfirmedImportOpen(true)
-  }
-
-  function closeConfirmedImport() {
-    setConfirmedImportOpen(false)
-    requestAnimationFrame(() => confirmedImportTriggerRef.current?.focus())
-  }
-
   return (
     <div className="glossary-tools-panel">
-      {canCurate ? <div className="action-card archive-tool-block">
-        <div className="archive-tool-block-head">
-          <div>
-            <strong>导入已确认术语</strong>
-            <span>用于已经人工确认、可直接合并到项目术语库的 XLSX / CSV / JSON。</span>
-          </div>
-          <button type="button" className="btn btn-primary" disabled={busy} onClick={openConfirmedImport}>导入已确认术语</button>
-        </div>
-      </div> : null}
       {canCurate ? <div className="action-card archive-tool-block">
         <div className="archive-tool-block-head">
           <div>
@@ -572,61 +638,30 @@ export function GlossaryToolsPanel({
             onTranslateMissingCandidates={candidateFlow.translateMissing}
           />
         ) : null}
-          <div className="muted-left">完整语言表不会直接写入项目术语库；只能先生成候选，再人工确认加入。</div>
       </div> : null}
-      <div className="action-card archive-tool-block">
-        <div className="archive-tool-block-head">
-          <div><strong>导出术语</strong><span>按当前项目全部已确认术语导出。</span></div>
-        </div>
-        <div className="row-actions">
-          <a className="btn btn-ghost" href={`/api/projects/${project.id}/glossary/export?format=xlsx`}>导出全部 XLSX</a>
-          <a className="btn btn-ghost" href={`/api/projects/${project.id}/glossary/export?format=csv`}>导出全部 CSV</a>
-          <a className="btn btn-ghost" href={`/api/projects/${project.id}/glossary/export?format=json`}>导出全部 JSON</a>
-        </div>
-      </div>
-      {confirmedImportOpen && canCurate ? (
-        <ArchiveImportFlow
-          project={project}
-          kind="glossary"
-          defaultLanguage={selectedLanguage}
-          initialArtifact={termArtifact}
-          onReadback={async (readbackProject) => { await onGlossaryImport({ readbackOnly: true, readbackProject }); onAssetChanged() }}
-          onClose={closeConfirmedImport}
-          onReviewPending={onReviewPending ? () => { setConfirmedImportOpen(false); onReviewPending() } : undefined}
-        />
-      ) : null}
     </div>
   )
 }
 
-function glossaryRowDraft(row: WideGlossaryRow): GlossaryWideDraft {
-  return {
-    term_key: row.term_key || '',
-    source: row.source || '',
-    category: row.category || '',
-    note: row.note || '',
-    targets: supportedLanguages.reduce((acc, lang) => {
-      acc[lang.code] = row.translations[lang.code]?.target || ''
-      return acc
-    }, {} as Record<LanguageCode, string>),
-  }
-}
-
 function WideGlossaryTermRowImpl({
   row,
+  revision,
   visibleLanguages,
   canCurate = true,
   selectedLanguage,
   onSave,
+  onLoadLatest,
   onDeleteTerm,
   onDeleteAll,
   onChanged,
 }: {
   row: WideGlossaryRow
+  revision: string
   visibleLanguages: LanguageCode[]
   canCurate?: boolean
   selectedLanguage: LanguageCode
-  onSave: (row: WideGlossaryRow, draft: GlossaryWideDraft, targetLanguages: LanguageCode[]) => Promise<boolean>
+  onSave: (row: WideGlossaryRow, draft: GlossaryWideDraft, targetLanguages: LanguageCode[], expectedRevision: string) => Promise<AssetSaveResult>
+  onLoadLatest: (row: WideGlossaryRow) => Promise<GlossaryLatestRow>
   onDeleteTerm: (term: GlossaryTerm) => Promise<boolean>
   onDeleteAll: (row: WideGlossaryRow) => Promise<boolean>
   onChanged: () => void
@@ -635,6 +670,11 @@ function WideGlossaryTermRowImpl({
   const [actionBusy, setActionBusy] = useState(false)
   const [draft, setDraft] = useState(() => glossaryRowDraft(row))
   const loadedLanguages = useRef(new Set(Object.keys(row.translations)))
+  const [editRevision, setEditRevision] = useState(revision)
+  const [conflict, setConflict] = useState(false)
+  const [latest, setLatest] = useState<GlossaryLatestRow | null>(null)
+  const [latestError, setLatestError] = useState('')
+  const pending = useRef(false)
 
   useEffect(() => {
     if (!editing) {
@@ -656,19 +696,67 @@ function WideGlossaryTermRowImpl({
   function beginEditing() {
     setDraft(glossaryRowDraft(row))
     loadedLanguages.current = new Set(Object.keys(row.translations))
+    setEditRevision(revision)
+    setConflict(false)
+    setLatest(null)
+    setLatestError('')
     setEditing(true)
   }
 
   function cancelEditing() {
     setDraft(glossaryRowDraft(row))
+    setConflict(false)
+    setLatest(null)
+    setLatestError('')
     setEditing(false)
   }
 
-  async function save() {
+  async function readLatest() {
+    setLatest(null)
+    setLatestError('')
+    try {
+      setLatest(await onLoadLatest(row))
+    } catch (error) {
+      setLatestError(`最新内容读取失败：${errorText(error)}。你的草稿仍保留。`)
+    }
+  }
+
+  async function save(useDraft = false) {
+    if (pending.current || (conflict && (!useDraft || !latest?.row))) return
+    pending.current = true
     setActionBusy(true)
     try {
-      if (await onSave(row, draft, visibleLanguages)) setEditing(false)
+      const result = await onSave(row, draft, visibleLanguages, useDraft ? latest!.revision : editRevision)
+      if (result === 'saved') {
+        setConflict(false)
+        setEditing(false)
+      } else if (result === 'conflict') {
+        setConflict(true)
+        await readLatest()
+      }
     } finally {
+      pending.current = false
+      setActionBusy(false)
+    }
+  }
+
+  function adoptLatest() {
+    if (!latest?.row || actionBusy) return
+    setDraft(glossaryRowDraft(latest.row))
+    loadedLanguages.current = new Set(Object.keys(latest.row.translations))
+    setEditRevision(latest.revision)
+    setConflict(false)
+    setLatest(null)
+  }
+
+  async function retryReadLatest() {
+    if (pending.current) return
+    pending.current = true
+    setActionBusy(true)
+    try {
+      await readLatest()
+    } finally {
+      pending.current = false
       setActionBusy(false)
     }
   }
@@ -695,7 +783,7 @@ function WideGlossaryTermRowImpl({
 
   function sharedCell(key: 'term_key' | 'source' | 'category' | 'note') {
     if (!editing) return <span className="readonly-cell">{row[key] || '-'}</span>
-    return <input className="cell-input" value={draft[key]} onChange={(event) => setDraft((value) => ({ ...value, [key]: event.target.value }))} />
+    return <input className="cell-input" value={draft[key]} disabled={actionBusy} onChange={(event) => setDraft((value) => ({ ...value, [key]: event.target.value }))} />
   }
 
   function targetCell(code: LanguageCode) {
@@ -703,10 +791,21 @@ function WideGlossaryTermRowImpl({
     if (!row.translations[code]?.record) {
       return <input className="cell-input" value="" disabled aria-label={`${languageSpec(code).short} 无归档记录`} title="无该语言记录，请先手动新增" placeholder="无该语言记录" />
     }
-    return <input className="cell-input" value={draft.targets[code] || ''} onChange={(event) => setDraft((value) => ({ ...value, targets: { ...value.targets, [code]: event.target.value } }))} />
+    return <input className="cell-input" value={draft.targets[code] || ''} disabled={actionBusy} onChange={(event) => setDraft((value) => ({ ...value, targets: { ...value.targets, [code]: event.target.value } }))} />
   }
 
+  const latestDraft = latest?.row ? glossaryRowDraft(latest.row) : null
+  const differences = latestDraft ? [
+    ...(['term_key', 'source', 'category', 'note'] as const).map((key) => ({
+      label: { term_key: '编号', source: '中文', category: '分类', note: '备注' }[key],
+      remote: latestDraft[key],
+      local: draft[key],
+    })),
+    ...visibleLanguages.map((language) => ({ label: languageSpec(language).short, remote: latestDraft.targets[language], local: draft.targets[language] })),
+  ].filter((item) => item.remote !== item.local) : []
+
   return (
+    <>
     <tr className={row.conflicts.length ? 'has-conflict' : ''}>
       <td>{sharedCell('term_key')}{row.conflicts.length ? <span className="conflict-badge" title={row.conflicts.map((item) => `${item.field}: ${item.values.join(' / ')}`).join('\n')}>字段冲突</span> : null}</td>
       <td>{sharedCell('source')}</td>
@@ -723,8 +822,8 @@ function WideGlossaryTermRowImpl({
               <>
                 {editing ? (
                   <>
-                    <button type="button" className="btn btn-primary btn-sm" disabled={actionBusy} onClick={save}>保存</button>
-                    <button type="button" className="btn btn-sm" disabled={actionBusy} onClick={cancelEditing}>取消</button>
+                    <button type="button" className="btn btn-primary btn-sm" disabled={actionBusy || conflict} onClick={() => void save()}>保存</button>
+                    {!conflict ? <button type="button" className="btn btn-sm" disabled={actionBusy} onClick={cancelEditing}>取消</button> : null}
                   </>
                 ) : (
                   <button type="button" className="btn btn-sm" disabled={actionBusy} onClick={beginEditing}>编辑</button>
@@ -733,7 +832,7 @@ function WideGlossaryTermRowImpl({
                   type="button"
                   className="btn btn-sm"
                   aria-label={`删除当前语言（${languageSpec(selectedLanguage).short}）`}
-                  disabled={actionBusy || !row.translations[selectedLanguage]?.record}
+                  disabled={actionBusy || conflict || !row.translations[selectedLanguage]?.record}
                   onClick={() => void removeCurrentLanguage()}
                 >
                   删 {languageSpec(selectedLanguage).short}
@@ -742,7 +841,7 @@ function WideGlossaryTermRowImpl({
                   type="button"
                   className="btn btn-sm btn-danger"
                   aria-label="删除全部语言"
-                  disabled={actionBusy}
+                  disabled={actionBusy || conflict}
                   onClick={() => void removeAllLanguages()}
                 >
                   删全部
@@ -752,6 +851,28 @@ function WideGlossaryTermRowImpl({
           </div>
         </td>
     </tr>
+    {conflict ? <tr data-testid="glossary-edit-conflict">
+      <td colSpan={5 + visibleLanguages.length}>
+        <div className="warn-line" role="alert">术语库已有更新，你的草稿已保留。请核对最新内容后选择处理方式。</div>
+        {actionBusy ? <div className="muted-left" role="status">正在读取最新内容…</div> : null}
+        {latestError ? <div className="info-line warn" role="alert">{latestError}</div> : null}
+        {latest && !latest.row ? <div className="info-line warn">原词条已删除或中文已变更，无法直接重新保存。请保留所需草稿，再返回列表定位词条。</div> : null}
+        {latestDraft ? <>
+          {differences.length ? <table aria-label="术语冲突对照">
+            <thead><tr><th>字段</th><th>服务器最新</th><th>我的草稿</th></tr></thead>
+            <tbody>{differences.map((item) => <tr key={item.label}><td>{item.label}</td><td>{item.remote || '（空）'}</td><td>{item.local || '（空）'}</td></tr>)}</tbody>
+          </table> : <div className="muted-left">当前词条内容与你的草稿一致；本次更新来自术语库的其他记录。</div>}
+        </> : null}
+        <div className="row-actions wrap">
+          {latest?.row ? <>
+            <button type="button" className="btn btn-ghost btn-sm" disabled={actionBusy} onClick={adoptLatest}>采用最新内容</button>
+            <button type="button" className="btn btn-primary btn-sm" disabled={actionBusy} onClick={() => void save(true)}>用我的草稿重新保存</button>
+          </> : <button type="button" className="btn btn-ghost btn-sm" disabled={actionBusy} onClick={() => void retryReadLatest()}>重试读取最新内容</button>}
+          <button type="button" className="btn btn-ghost btn-sm" disabled={actionBusy} onClick={() => { setConflict(false); setEditing(false); onChanged() }}>放弃草稿并刷新列表</button>
+        </div>
+      </td>
+    </tr> : null}
+    </>
   )
 }
 
@@ -779,7 +900,7 @@ function TranslationArchiveTabImpl({
   status: string
   onUploadArchive: (file: File) => Promise<Artifact | null>
   onImportArchive: (artifact?: Artifact | null, options?: ArchiveImportReadbackOptions) => Promise<boolean>
-  onAddTranslation: (form: FormData) => void
+  onAddTranslation: (form: FormData) => Promise<boolean>
   onUpdateTranslation: (entry: TranslationEntry, updates: Partial<TranslationEntry>) => Promise<void>
   onDeleteTranslation: (entry: TranslationEntry) => Promise<boolean>
   selectedLanguage: LanguageCode
@@ -798,6 +919,9 @@ function TranslationArchiveTabImpl({
   const [page, setPage] = useState(1)
   const [unfilteredTotal, setUnfilteredTotal] = useState(0)
   const [mutationError, setMutationError] = useState('')
+  const [manualAddPending, setManualAddPending] = useState(false)
+  const [manualAddError, setManualAddError] = useState('')
+  const manualAddRequestRef = useRef<object | null>(null)
   const requestedLanguages = supportedLanguages
     .map((language) => language.code)
     .filter((code) => code === 'en' || code === selectedLanguage || displayLanguages.includes(code))
@@ -828,11 +952,40 @@ function TranslationArchiveTabImpl({
     setPage(1)
     setUnfilteredTotal(0)
     setMutationError('')
+    setManualAddPending(false)
+    setManualAddError('')
+    manualAddRequestRef.current = null
   }, [project.id])
 
   function refreshAssets() {
     setPage(1)
     assetRows.refresh()
+  }
+
+  async function addManualTranslation(form: HTMLFormElement) {
+    if (manualAddRequestRef.current) return
+    const request = {}
+    const data = new FormData(form)
+    manualAddRequestRef.current = request
+    setManualAddPending(true)
+    setManualAddError('')
+    try {
+      const saved = await onAddTranslation(data)
+      if (manualAddRequestRef.current !== request || !form.isConnected) return
+      if (!saved) {
+        setManualAddError('译文新增失败，输入已保留，可修改后重试。')
+        return
+      }
+      form.reset()
+      refreshAssets()
+    } catch (error) {
+      if (manualAddRequestRef.current === request && form.isConnected) setManualAddError(`译文新增失败：${errorText(error)} 输入已保留。`)
+    } finally {
+      if (manualAddRequestRef.current === request) {
+        manualAddRequestRef.current = null
+        setManualAddPending(false)
+      }
+    }
   }
 
   function toggleDisplayLanguage(code: LanguageCode) {
@@ -941,7 +1094,7 @@ function TranslationArchiveTabImpl({
   return (
     <div className="card">
       <div className="card-title">
-        <div className="left">项目译文归档（{searchQuery.trim() ? assetRows.totalRows : unfilteredTotal} 个 CN 源文）</div>
+        <div className="left">项目译文归档（{searchQuery.trim() ? assetRows.totalRows : unfilteredTotal} 条原文）</div>
         <div className="card-actions">
           {canCurate ? <button type="button" className="btn btn-primary btn-sm" onClick={openImport}>导入译文</button> : null}
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => setExportOpen((value) => !value)}>{exportOpen ? '收起导出' : '导出'}</button>
@@ -953,7 +1106,7 @@ function TranslationArchiveTabImpl({
         onChange={(value) => { setSearchQuery(value); setPage(1) }}
         totalRows={unfilteredTotal}
         filteredRows={assetRows.totalRows}
-        placeholder="强匹配搜索 ID / CN / 译文 / 备注"
+        placeholder="搜索编号、中文、译文或备注"
       />
       {exportOpen ? <TranslationArchiveExportPanel project={project} exportLanguage={exportLanguage} setExportLanguage={setExportLanguage} /> : null}
       <ActionStatus status={status} busy={busy} />
@@ -985,22 +1138,26 @@ function TranslationArchiveTabImpl({
       {canCurate ? (
         <details className="manual-maintenance" data-testid="manual-archive-tools">
           <summary>手动维护归档</summary>
-          <form className="glossary-form" onSubmit={(event) => {
+          <form key={project.id} className="manual-add-form" aria-busy={manualAddPending} onSubmit={(event) => {
             event.preventDefault()
-            const form = event.currentTarget
-            void Promise.resolve(onAddTranslation(new FormData(form))).then(() => { form.reset(); refreshAssets() })
+            void addManualTranslation(event.currentTarget)
           }}>
-            <input name="entry_key" placeholder="ID" />
-            <input name="source" placeholder="CN" required />
-            <input name="target" placeholder={lang.targetHeader} />
-            <input name="note" placeholder="备注" />
-            <input name="language" type="hidden" value={selectedLanguage} />
-            <button className="btn btn-primary btn-sm">+ 新增 {lang.short}</button>
+            <fieldset className="manual-add-fields" disabled={manualAddPending}>
+              <div className="glossary-form">
+                <input name="entry_key" placeholder="编号（可选）" />
+                <input name="source" placeholder="中文原文" required />
+                <input name="target" placeholder={lang.targetHeader} />
+                <input name="note" placeholder="备注" />
+                <input name="language" type="hidden" value={selectedLanguage} />
+                <button className="btn btn-primary btn-sm">{manualAddPending ? '正在新增…' : `+ 新增 ${lang.short}`}</button>
+              </div>
+              <div className="language-inline-select">
+                <span>新增语言：</span>
+                <LanguageSelector selectedLanguage={selectedLanguage} setSelectedLanguage={setSelectedLanguage} />
+              </div>
+            </fieldset>
+            {manualAddError ? <div className="info-line warn" role="alert">{status.startsWith('译文新增失败：') ? `${status} 输入已保留。` : manualAddError}</div> : null}
           </form>
-          <div className="language-inline-select">
-            <span>新增语言：</span>
-            <LanguageSelector selectedLanguage={selectedLanguage} setSelectedLanguage={setSelectedLanguage} />
-          </div>
         </details>
       ) : null}
       {assetRows.totalRows || searchQuery.trim() ? (
@@ -1015,8 +1172,8 @@ function TranslationArchiveTabImpl({
             <table className="glossary-table translation-archive-table translation-wide-table">
               <thead>
                 <tr>
-                  <th>ID</th>
-                  <th>CN</th>
+                  <th>编号</th>
+                  <th>中文</th>
                   {visibleLanguages.map((code) => {
                     const spec = languageSpec(code)
                     return (

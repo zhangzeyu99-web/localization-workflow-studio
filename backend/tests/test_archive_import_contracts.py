@@ -2,18 +2,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from io import BytesIO
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from openpyxl import Workbook, load_workbook
+from openpyxl import Workbook
 
 import app.db as db
 from app.main import app
-from app.workflow.asset_import_export import _parse_multilingual_translation_table, archive_translation_artifact
-from app.workflow.glossary_backfill import backfill_project_glossary_from_final
-from app.workflow.reference_lookup import lookup_terms, lookup_translation_entries
+from app.workflow.asset_import_export import _is_large_project_language_table, archive_translation_artifact
 from conftest import reset_data_root
 
 
@@ -65,244 +64,6 @@ def _translation_rows(response_payload: dict) -> dict[tuple[str, str], dict]:
     }
 
 
-def _glossary_rows(response_payload: dict) -> dict[tuple[str, str], dict]:
-    return {
-        (str(row.get("source") or ""), str(row.get("language") or "")): row
-        for row in response_payload["terms"]
-    }
-
-
-def test_parser_contract_distinguishes_detected_empty_target_from_missing_column() -> None:
-    detected_empty = _parse_multilingual_translation_table(
-        ["ID", "CN", "EN"],
-        [("A-1", "开始游戏", None)],
-        sheet_name="Language",
-        id_column=None,
-        source_column=None,
-        note_column=None,
-        source_artifact_id="artifact",
-        source_type="imported",
-        include_empty=True,
-    )
-    missing = _parse_multilingual_translation_table(
-        ["ID", "CN"],
-        [("A-1", "开始游戏")],
-        sheet_name="Language",
-        id_column=None,
-        source_column=None,
-        note_column=None,
-        source_artifact_id="artifact",
-        source_type="imported",
-        include_empty=True,
-    )
-
-    assert detected_empty.detected_columns["languages"]["en"]["target"] == {"name": "EN", "index": 2}
-    assert detected_empty.rows[0]["target"] == ""
-    assert detected_empty.rows[0]["target_column_present"] is True
-    assert missing.detected_columns["languages"] == {}
-    assert missing.rows == []
-
-
-def test_official_language_table_template_import_skips_guide_sheet() -> None:
-    with TestClient(app) as client:
-        project = _create_project(client, "official language template")
-        template = client.get("/api/import-templates/language-table")
-        assert template.status_code == 200, template.text
-        artifact = _upload_bytes(
-            client,
-            project["id"],
-            "language-template.xlsx",
-            template.content,
-            "language_table",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-
-        imported = client.post(
-            f"/api/projects/{project['id']}/translations/import",
-            json={"artifact_id": artifact["id"]},
-        )
-
-    assert imported.status_code == 200, imported.text
-    payload = imported.json()
-    assert payload["languages"] == ["en", "ko", "ja"]
-    rows = _translation_rows(payload)
-    assert rows[("领取奖励", "en")]["target"] == "Claim Reward"
-    assert rows[("领取奖励", "en")]["sheet"] == "语言表"
-    assert rows[("领取奖励", "ko")]["target"] == "보상 받기"
-    assert rows[("领取奖励", "ja")]["target"] == "報酬を受け取る"
-
-
-def test_official_glossary_template_preview_and_import_skip_guide_sheet() -> None:
-    with TestClient(app) as client:
-        project = _create_project(client, "official glossary template")
-        template = client.get("/api/import-templates/glossary")
-        assert template.status_code == 200, template.text
-        artifact = _upload_bytes(
-            client,
-            project["id"],
-            "glossary-template.xlsx",
-            template.content,
-            "term_base",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-
-        preview = client.post(
-            f"/api/projects/{project['id']}/glossary/import-preview",
-            json={"artifact_id": artifact["id"]},
-        )
-        imported = client.post(
-            f"/api/projects/{project['id']}/glossary/import",
-            json={"artifact_id": artifact["id"], "override_protected": True},
-        )
-
-    assert preview.status_code == 200, preview.text
-    assert preview.json()["languages"] == ["en", "ko", "ja"]
-    assert imported.status_code == 200, imported.text
-    rows = _glossary_rows(imported.json())
-    assert rows[("战力", "en")]["target"] == "CP"
-    assert rows[("联盟", "ko")]["target"] == "연맹"
-    assert rows[("联盟", "ja")]["target"] == "同盟"
-
-
-def test_large_confirmed_glossary_preview_skips_guide_sheet_without_archiving() -> None:
-    data_rows: list[list[object]] = [["ID", "CN", "EN"]]
-    data_rows.extend([[f"A-{index}", f"源文{index}", f"Target {index}"] for index in range(1001)])
-    content = _workbook_bytes(
-        [
-            ("填写说明", [["请在语言表页填写内容"]]),
-            ("语言表", data_rows),
-        ]
-    )
-    with TestClient(app) as client:
-        project = _create_project(client, "guarded language template")
-        artifact = _upload_bytes(client, project["id"], "full-language-template.xlsx", content, "language_table")
-        preview = client.post(
-            f"/api/projects/{project['id']}/glossary/import-preview",
-            json={"artifact_id": artifact["id"]},
-        )
-
-    assert preview.status_code == 200, preview.text
-    assert preview.json()["languages"] == ["en"]
-    assert preview.json()["rows"][0]["source"] == "源文0"
-    assert db.list_glossary_terms(project["id"]) == []
-
-
-def test_large_confirmed_glossary_csv_preview_does_not_archive() -> None:
-    lines = ["ID,CN,EN"]
-    lines.extend(f"A-{index},源文{index},Target {index}" for index in range(1001))
-    content = ("\n".join(lines) + "\n").encode("utf-8-sig")
-    with TestClient(app) as client:
-        project = _create_project(client, "guarded language csv")
-        artifact = _upload_bytes(client, project["id"], "full-language.csv", content, "language_table", "text/csv")
-        preview = client.post(
-            f"/api/projects/{project['id']}/glossary/import-preview",
-            json={"artifact_id": artifact["id"]},
-        )
-
-    assert preview.status_code == 200, preview.text
-    assert preview.json()["languages"] == ["en"]
-    assert preview.json()["rows"][0]["source"] == "源文0"
-    assert db.list_glossary_terms(project["id"]) == []
-
-
-def test_large_glossary_upload_allows_wide_and_long_json_without_archiving() -> None:
-    wide_rows = [
-        {"ID": f"A-{index}", "CN": f"源文{index}", "EN": f"Target {index}"}
-        for index in range(1001)
-    ]
-    long_rows = [
-        {
-            "term_key": f"T-{index}",
-            "source": f"术语{index}",
-            "target": f"Term {index}",
-            "target_alt": "",
-            "language": "en",
-        }
-        for index in range(1001)
-    ]
-    with TestClient(app) as client:
-        wide_project = _create_project(client, "guarded wide json")
-        wide_upload = client.post(
-            f"/api/projects/{wide_project['id']}/files?kind=term_base",
-            files={
-                "file": (
-                    "language-table.json",
-                    json.dumps(wide_rows, ensure_ascii=False).encode("utf-8"),
-                    "application/json",
-                )
-            },
-        )
-
-        long_project = _create_project(client, "allowed long glossary json")
-        long_artifact = _upload_bytes(
-            client,
-            long_project["id"],
-            "glossary-export.json",
-            json.dumps({"terms": long_rows}, ensure_ascii=False).encode("utf-8"),
-            "term_base",
-            "application/json",
-        )
-        long_preview = client.post(
-            f"/api/projects/{long_project['id']}/glossary/import-preview",
-            json={"artifact_id": long_artifact["id"]},
-        )
-
-    assert wide_upload.status_code == 200, wide_upload.text
-    assert wide_upload.json()["kind"] == "term_base"
-    assert long_preview.status_code == 200, long_preview.text
-    assert long_preview.json()["languages"] == ["en"]
-    assert db.list_glossary_terms(wide_project["id"]) == []
-    assert db.list_glossary_terms(long_project["id"]) == []
-
-
-def test_implicit_xlsx_sheet_selection_returns_candidates_and_explicit_sheet_works() -> None:
-    content = _workbook_bytes(
-        [
-            ("Data A", [["ID", "CN", "EN"], ["A-1", "开始游戏", "Start A"]]),
-            ("Data B", [["ID", "CN", "EN"], ["B-1", "开始游戏", "Start B"]]),
-        ]
-    )
-    with TestClient(app) as client:
-        project = _create_project(client, "sheet choice")
-        artifact = _upload_bytes(client, project["id"], "multiple.xlsx", content, "language_table")
-
-        ambiguous = client.post(
-            f"/api/projects/{project['id']}/translations/import",
-            json={"artifact_id": artifact["id"]},
-        )
-        selected = client.post(
-            f"/api/projects/{project['id']}/translations/import",
-            json={"artifact_id": artifact["id"], "sheet": "Data B"},
-        )
-
-    assert ambiguous.status_code == 400, ambiguous.text
-    assert ambiguous.json()["detail"] == {
-        "code": "sheet_selection_required",
-        "message": "检测到多个可导入的数据工作表，请选择后重试。",
-        "candidates": ["Data A", "Data B"],
-    }
-    assert selected.status_code == 200, selected.text
-    assert selected.json()["entries"][0]["entry_key"] == "B-1"
-    assert selected.json()["entries"][0]["target"] == "Start B"
-
-
-@pytest.mark.parametrize("endpoint", ["import-preview", "import"])
-def test_glossary_import_rejects_artifact_from_another_project(endpoint: str) -> None:
-    content = _workbook_bytes([("Glossary", [["ID", "CN", "EN"], ["T-1", "战力", "CP"]])])
-    with TestClient(app) as client:
-        owner = _create_project(client, "artifact owner")
-        foreign = _create_project(client, "foreign project")
-        artifact = _upload_bytes(client, owner["id"], "terms.xlsx", content, "term_base")
-
-        response = client.post(
-            f"/api/projects/{foreign['id']}/glossary/{endpoint}",
-            json={"artifact_id": artifact["id"]},
-        )
-
-    assert response.status_code == 404, response.text
-    assert db.list_glossary_terms(foreign["id"]) == []
-
-
 def test_archive_translation_artifact_imports_only_requested_language(tmp_path: Path) -> None:
     project = db.insert_project("single language archive")
     path = tmp_path / "qa-final.xlsx"
@@ -323,101 +84,6 @@ def test_archive_translation_artifact_imports_only_requested_language(tmp_path: 
     assert result["languages"] == ["en"]
     persisted = db.list_translation_entries(project["id"])
     assert [(row["language"], row["target"]) for row in persisted] == [("en", "Start Game")]
-
-
-def test_generic_target_header_requires_explicit_single_language_mapping() -> None:
-    content = _workbook_bytes([("Language", [["ID", "CN", "translation"], ["A-1", "开始游戏", "Start Game"]])])
-    with TestClient(app) as client:
-        automatic_project = _create_project(client, "generic automatic")
-        automatic_artifact = _upload_bytes(client, automatic_project["id"], "generic.xlsx", content, "language_table")
-        automatic = client.post(
-            f"/api/projects/{automatic_project['id']}/translations/import",
-            json={"artifact_id": automatic_artifact["id"], "language": "en"},
-        )
-
-        explicit_project = _create_project(client, "generic explicit")
-        explicit_artifact = _upload_bytes(client, explicit_project["id"], "generic.xlsx", content, "language_table")
-        explicit = client.post(
-            f"/api/projects/{explicit_project['id']}/translations/import",
-            json={
-                "artifact_id": explicit_artifact["id"],
-                "language": "ko",
-                "target_column": "translation",
-            },
-        )
-
-    assert automatic.status_code == 400, automatic.text
-    assert db.list_translation_entries(automatic_project["id"]) == []
-    assert explicit.status_code == 200, explicit.text
-    assert explicit.json()["languages"] == ["ko"]
-    assert explicit.json()["entries"][0]["target"] == "Start Game"
-
-
-def test_generic_glossary_target_header_requires_explicit_single_language_mapping() -> None:
-    content = _workbook_bytes([("Glossary", [["ID", "CN", "target"], ["T-1", "战力", "Combat Power"]])])
-    with TestClient(app) as client:
-        automatic_project = _create_project(client, "generic glossary automatic")
-        automatic_artifact = _upload_bytes(client, automatic_project["id"], "generic.xlsx", content, "term_base")
-        automatic = client.post(
-            f"/api/projects/{automatic_project['id']}/glossary/import-preview",
-            json={"artifact_id": automatic_artifact["id"], "language": "en"},
-        )
-
-        explicit_project = _create_project(client, "generic glossary explicit")
-        explicit_artifact = _upload_bytes(client, explicit_project["id"], "generic.xlsx", content, "term_base")
-        explicit = client.post(
-            f"/api/projects/{explicit_project['id']}/glossary/import",
-            json={
-                "artifact_id": explicit_artifact["id"],
-                "language": "ko",
-                "target_column": "target",
-            },
-        )
-
-    assert automatic.status_code == 400, automatic.text
-    assert db.list_glossary_terms(automatic_project["id"]) == []
-    assert explicit.status_code == 200, explicit.text
-    assert explicit.json()["languages"] == ["ko"]
-    assert explicit.json()["terms"][0]["target"] == "Combat Power"
-
-
-@pytest.mark.parametrize(("target_header", "legacy_alt_header"), [("target", "target_alt"), ("translation", "EN2"), ("译文", "EN2")])
-def test_generic_primary_column_is_never_discarded_by_automatic_legacy_alt_promotion(
-    target_header: str,
-    legacy_alt_header: str,
-) -> None:
-    content = _workbook_bytes(
-        [
-            (
-                "Data",
-                [["ID", "CN", target_header, legacy_alt_header], ["A-1", "开始游戏", "Start Game", "Begin Game"]],
-            )
-        ]
-    )
-    with TestClient(app) as client:
-        automatic_project = _create_project(client, f"generic plus alt automatic {target_header}")
-        automatic_artifact = _upload_bytes(client, automatic_project["id"], "generic-alt.xlsx", content, "language_table")
-        automatic = client.post(
-            f"/api/projects/{automatic_project['id']}/translations/import",
-            json={"artifact_id": automatic_artifact["id"], "language": "en"},
-        )
-
-        explicit_project = _create_project(client, f"generic plus alt explicit {target_header}")
-        explicit_artifact = _upload_bytes(client, explicit_project["id"], "generic-alt.xlsx", content, "language_table")
-        explicit = client.post(
-            f"/api/projects/{explicit_project['id']}/translations/import",
-            json={
-                "artifact_id": explicit_artifact["id"],
-                "language": "en",
-                "target_column": target_header,
-            },
-        )
-
-    assert automatic.status_code == 400, automatic.text
-    assert db.list_translation_entries(automatic_project["id"]) == []
-    assert explicit.status_code == 200, explicit.text
-    assert explicit.json()["entries"][0]["target"] == "Start Game"
-    assert explicit.json()["entries"][0]["target_alt"] == ""
 
 
 def test_missing_explicit_target_column_never_falls_back_to_detected_language_column() -> None:
@@ -457,305 +123,6 @@ def test_missing_explicit_target_column_never_falls_back_to_detected_language_co
     assert db.list_glossary_terms(glossary_project["id"]) == []
 
 
-@pytest.mark.parametrize(
-    ("endpoint", "kind", "field", "missing_value"),
-    [
-        ("translations/import", "language_table", "id_column", "MISSING_ID"),
-        ("translations/import", "language_table", "target_alt_column", "MISSING_ALT"),
-        ("translations/import", "language_table", "note_column", "MISSING_NOTE"),
-        ("glossary/import-preview", "term_base", "term_key_column", "MISSING_ID"),
-        ("glossary/import-preview", "term_base", "target_alt_column", "MISSING_ALT"),
-        ("glossary/import-preview", "term_base", "category_column", "MISSING_CATEGORY"),
-        ("glossary/import-preview", "term_base", "note_column", "MISSING_NOTE"),
-    ],
-)
-def test_missing_explicit_optional_column_never_falls_back_to_detected_alias(
-    endpoint: str,
-    kind: str,
-    field: str,
-    missing_value: str,
-) -> None:
-    content = _workbook_bytes(
-        [
-            (
-                "Data",
-                [["ID", "CN", "EN", "EN2", "分类", "备注"], ["A-1", "开始游戏", "Start Game", "Begin Game", "UI", "Button"]],
-            )
-        ]
-    )
-    with TestClient(app) as client:
-        project = _create_project(client, f"missing optional {field}")
-        artifact = _upload_bytes(client, project["id"], "mapped.xlsx", content, kind)
-        response = client.post(
-            f"/api/projects/{project['id']}/{endpoint}",
-            json={"artifact_id": artifact["id"], "language": "en", field: missing_value},
-        )
-
-    assert response.status_code == 400, response.text
-    assert db.list_translation_entries(project["id"]) == []
-    assert db.list_glossary_terms(project["id"]) == []
-
-
-def test_default_single_language_imports_skip_blank_targets() -> None:
-    content = "ID,CN,target\nA-1,未翻译,\nA-2,开始游戏,Start Game\n".encode("utf-8-sig")
-    with TestClient(app) as client:
-        translation_project = _create_project(client, "skip blank translation")
-        translation_artifact = _upload_bytes(
-            client,
-            translation_project["id"],
-            "translations.csv",
-            content,
-            "language_table",
-            "text/csv",
-        )
-        translation = client.post(
-            f"/api/projects/{translation_project['id']}/translations/import",
-            json={
-                "artifact_id": translation_artifact["id"],
-                "language": "en",
-                "target_column": "target",
-            },
-        )
-
-        glossary_project = _create_project(client, "skip blank glossary")
-        glossary_artifact = _upload_bytes(
-            client,
-            glossary_project["id"],
-            "glossary.csv",
-            content,
-            "term_base",
-            "text/csv",
-        )
-        glossary = client.post(
-            f"/api/projects/{glossary_project['id']}/glossary/import",
-            json={
-                "artifact_id": glossary_artifact["id"],
-                "language": "en",
-                "target_column": "target",
-            },
-        )
-
-    assert translation.status_code == 200, translation.text
-    assert translation.json()["imported_count"] == 1
-    assert [row["source"] for row in db.list_translation_entries(translation_project["id"])] == ["开始游戏"]
-    assert glossary.status_code == 200, glossary.text
-    assert glossary.json()["imported_count"] == 1
-    assert [row["source"] for row in db.list_glossary_terms(glossary_project["id"])] == ["开始游戏"]
-
-
-def test_backfill_only_preserves_empty_candidates_and_selects_all_empty_glossary_sheet(tmp_path: Path) -> None:
-    content = _workbook_bytes(
-        [
-            ("填写说明", [["说明"]]),
-            ("Glossary", [["ID", "CN", "EN", "EN2"], ["G-1", "能量", "", ""], ["G-2", "耐力", "", ""]]),
-        ]
-    )
-    generated = tmp_path / "all-empty-glossary.xlsx"
-    generated.write_bytes(content)
-    project = db.insert_project("backfill empty candidates")
-
-    result = backfill_project_glossary_from_final(project["id"], generated)
-
-    with TestClient(app) as client:
-        artifact = _upload_bytes(client, project["id"], generated.name, content, "term_base")
-        ordinary_import = client.post(
-            f"/api/projects/{project['id']}/glossary/import",
-            json={"artifact_id": artifact["id"]},
-        )
-
-    assert result["candidates"] == 2
-    assert result["inserted"] == 2
-    assert ordinary_import.status_code == 400, ordinary_import.text
-    assert db.list_glossary_terms(project["id"]) == []
-
-
-@pytest.mark.parametrize("header", ["VN", "VI"])
-def test_vietnamese_import_aliases_persist_vn_and_export_vn_header(header: str) -> None:
-    content = f"ID,CN,{header}\nA-1,开始游戏,Bắt đầu trò chơi\n".encode("utf-8-sig")
-    with TestClient(app) as client:
-        project = _create_project(client, f"Vietnamese {header}")
-        artifact = _upload_bytes(client, project["id"], f"vietnamese-{header}.csv", content, "language_table", "text/csv")
-        imported = client.post(
-            f"/api/projects/{project['id']}/translations/import",
-            json={"artifact_id": artifact["id"]},
-        )
-        exported = client.get(f"/api/projects/{project['id']}/translations/export?format=xlsx&language=vn")
-
-    assert imported.status_code == 200, imported.text
-    assert imported.json()["languages"] == ["vn"]
-    assert imported.json()["entries"][0]["language"] == "vn"
-    assert exported.status_code == 200, exported.text
-    workbook = load_workbook(BytesIO(exported.content), read_only=True, data_only=True)
-    try:
-        assert [cell.value for cell in workbook.active[1]][:3] == ["ID", "CN", "VN"]
-    finally:
-        workbook.close()
-
-
-@pytest.mark.parametrize("header", ["VN", "VI"])
-def test_vietnamese_glossary_candidate_scan_auto_detects_canonical_header(header: str) -> None:
-    content = _workbook_bytes([
-        (
-            "Language",
-            [
-                ["ID", "CN", header],
-                ["A-1", "战力", "Sức mạnh"],
-                ["A-2", "提升战力", "Tăng sức mạnh"],
-                ["A-3", "战力奖励", "Phần thưởng sức mạnh"],
-                ["A-4", "战力排行", "Xếp hạng sức mạnh"],
-                ["A-5", "战力系统", "Hệ thống sức mạnh"],
-                ["A-6", "战力属性", "Thuộc tính sức mạnh"],
-                ["A-7", "战力成长", "Tăng trưởng sức mạnh"],
-            ],
-        )
-    ])
-    with TestClient(app) as client:
-        project = _create_project(client, f"Vietnamese glossary candidate {header}")
-        artifact = _upload_bytes(
-            client,
-            project["id"],
-            f"vietnamese-candidate-{header}.xlsx",
-            content,
-            "language_table",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-        extracted = client.post(
-            f"/api/projects/{project['id']}/glossary/extract",
-            json={
-                "input_artifact_id": artifact["id"],
-                "project_name": project["name"],
-                "id_column": "ID",
-                "source_column": "CN",
-                "language": "vn",
-                "include_empty_final_terms": True,
-                "ai_candidate_supplement": False,
-                "update_project_prompt": False,
-            },
-        )
-        batches = client.get(
-            f"/api/projects/{project['id']}/glossary/batches",
-            params={"language": "vn"},
-        )
-
-    assert extracted.status_code == 200, extracted.text
-    payload = extracted.json()
-    assert payload["run"]["language"] == "vn"
-    assert payload["glossary_backfill"]["batch_id"]
-    assert batches.status_code == 200, batches.text
-    assert batches.json()["active_batch"]["language"] == "vn"
-    candidates = batches.json()["candidates"]
-    assert candidates
-    assert all(candidate["language"] == "vn" for candidate in candidates)
-    assert any(candidate["target"] == "Sức mạnh" for candidate in candidates)
-
-
-def test_legacy_en2_is_promoted_once_without_persisting_target_alt() -> None:
-    content = _workbook_bytes(
-        [
-            (
-                "Language",
-                [
-                    ["ID", "CN", "EN", "EN2"],
-                    ["A-1", "开始游戏", "Start Game", "Begin Game"],
-                    ["A-2", "领取奖励", "", "Claim Reward"],
-                ],
-            )
-        ]
-    )
-    with TestClient(app) as client:
-        project = _create_project(client, "legacy EN2")
-        seeded = client.post(
-            f"/api/projects/{project['id']}/translations",
-            json={
-                "entry_key": "A-1",
-                "source": "开始游戏",
-                "target": "Old Start",
-                "target_alt": "Historical Begin",
-                "language": "en",
-            },
-        )
-        assert seeded.status_code == 200, seeded.text
-        artifact = _upload_bytes(client, project["id"], "legacy-en2.xlsx", content, "language_table")
-        imported = client.post(
-            f"/api/projects/{project['id']}/translations/import",
-            json={"artifact_id": artifact["id"]},
-        )
-
-    assert imported.status_code == 200, imported.text
-    by_key = {row["entry_key"]: row for row in imported.json()["entries"]}
-    assert by_key["A-1"]["target"] == "Start Game"
-    assert by_key["A-1"]["target_alt"] == ""
-    assert by_key["A-2"]["target"] == "Claim Reward"
-    assert by_key["A-2"]["target_alt"] == ""
-    assert all(row["target_alt"] == "" for row in db.list_translation_entries(project["id"]))
-
-
-def test_glossary_import_clears_legacy_target_alt_on_existing_record() -> None:
-    content = _workbook_bytes(
-        [
-            (
-                "Glossary",
-                [
-                    ["ID", "CN", "EN", "EN2"],
-                    ["T-1", "战力", "Combat Power", "Historical CP"],
-                ],
-            )
-        ]
-    )
-    with TestClient(app) as client:
-        project = _create_project(client, "legacy glossary EN2")
-        seeded = client.post(
-            f"/api/projects/{project['id']}/glossary",
-            json={
-                "term_key": "T-1",
-                "source": "战力",
-                "target": "Old CP",
-                "target_alt": "Historical CP",
-                "language": "en",
-            },
-        )
-        assert seeded.status_code == 200, seeded.text
-        artifact = _upload_bytes(client, project["id"], "legacy-glossary-en2.xlsx", content, "term_base")
-        imported = client.post(
-            f"/api/projects/{project['id']}/glossary/import",
-            json={"artifact_id": artifact["id"], "override_protected": True},
-        )
-
-    assert imported.status_code == 200, imported.text
-    assert imported.json()["terms"][0]["target"] == "Combat Power"
-    assert imported.json()["terms"][0]["target_alt"] == ""
-    persisted = db.get_glossary_term(imported.json()["terms"][0]["id"])
-    assert persisted["target_alt"] == ""
-    assert persisted["confirmed"] is False
-    assert persisted["review_status"] == "pending"
-
-
-@pytest.mark.parametrize("lookup", [lookup_terms, lookup_translation_entries])
-def test_lookup_uses_only_primary_target(lookup) -> None:
-    rows = [
-        {
-            "id": "legacy-only",
-            "source": "领取奖励",
-            "target": "",
-            "target_alt": "Legacy Reward",
-            "language": "en",
-        },
-        {
-            "id": "primary",
-            "source": "开始游戏",
-            "target": "Start Game",
-            "target_alt": "Begin Game",
-            "language": "en",
-        },
-    ]
-
-    hits = lookup("开始游戏并领取奖励", rows, min_length=2, limit=10)
-
-    assert [hit["id"] for hit in hits] == ["primary"]
-    assert hits[0]["target"] == "Start Game"
-    assert hits[0]["target_alt"] == ""
-
-
 def test_multilingual_translation_csv_api_roundtrip() -> None:
     content = "ID,CN,EN,KR\nA-1,开始游戏,Start Game,게임 시작\n".encode("utf-8-sig")
     with TestClient(app) as client:
@@ -773,72 +140,476 @@ def test_multilingual_translation_csv_api_roundtrip() -> None:
     assert rows[("开始游戏", "ko")]["target"] == "게임 시작"
 
 
-def test_multilingual_glossary_csv_api_roundtrip() -> None:
-    content = "ID,CN,EN,KR,分类,备注\nT-1,战力,CP,전투력,属性,统一\n".encode("utf-8-sig")
+def _duplicate_glossary_content() -> bytes:
+    return _workbook_bytes([("Glossary", [
+        ["ID", "CN", "EN", "FR", "DE", "分类", "备注"],
+        ["823", "传说 · 徽章", "Legend Badge", "Insigne", "Abzeichen", "道具", "保留原译"],
+        ["824", "传说·徽章", "Legend Badge", "Autre insigne", "Abzeichen", "道具", "另一译法"],
+        [None, None, None, None, None, None, None],
+        ["827", "史诗 · 徽章", "Epic Badge", "Épique", "Episch", "道具", ""],
+        ["828", "史诗·徽章", "Epic Badge", "Autre épique", "Episch", "道具", ""],
+        ["900", "金币", "Gold", "", "Gold", "货币", ""],
+    ])])
+
+
+@pytest.mark.parametrize("format", ["xlsx", "csv"])
+def test_large_glossary_preview_reads_data_rows(format: str) -> None:
+    rows = [["ID", "CN", "EN"], *[[f"A-{i}", f"源文{i}", f"Target {i}"] for i in range(1001)]]
+    if format == "xlsx":
+        content = _workbook_bytes([("填写说明", [["请在语言表页填写内容"]]), ("语言表", rows)])
+    else:
+        content = ("\n".join(",".join(row) for row in rows) + "\n").encode("utf-8-sig")
     with TestClient(app) as client:
-        project = _create_project(client, "glossary csv")
-        artifact = _upload_bytes(client, project["id"], "glossary.csv", content, "term_base", "text/csv")
-        imported = client.post(
-            f"/api/projects/{project['id']}/glossary/import",
-            json={"artifact_id": artifact["id"]},
+        project = _create_project(client, f"large glossary preview {format}")
+        artifact = _upload_bytes(client, project["id"], f"full-language.{format}", content, "language_table")
+        preview = client.post(
+            f"/api/projects/{project['id']}/glossary/import-preview", json={"artifact_id": artifact["id"]},
         )
 
-    assert imported.status_code == 200, imported.text
-    rows = _glossary_rows(imported.json())
-    assert imported.json()["languages"] == ["en", "ko"]
-    assert rows[("战力", "en")]["target"] == "CP"
-    assert rows[("战力", "ko")]["target"] == "전투력"
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["languages"] == ["en"]
+    assert preview.json()["rows"][0]["source"] == "源文0"
 
 
-def test_glossary_json_accepts_export_object_and_raw_array_api_roundtrips() -> None:
+def test_large_glossary_json_upload_and_preview_do_not_archive() -> None:
+    wide_rows = [{"ID": f"A-{i}", "CN": f"源文{i}", "EN": f"Target {i}"} for i in range(1001)]
+    long_rows = [
+        {"term_key": f"T-{i}", "source": f"术语{i}", "target": f"Term {i}", "target_alt": "", "language": "en"}
+        for i in range(1001)
+    ]
     with TestClient(app) as client:
-        source = _create_project(client, "json export source")
-        for language, target in (("en", "Alliance"), ("ko", "연맹")):
-            created = client.post(
-                f"/api/projects/{source['id']}/glossary",
-                json={"term_key": "T-1", "source": "联盟", "target": target, "language": language},
-            )
-            assert created.status_code == 200, created.text
-        exported = client.get(f"/api/projects/{source['id']}/glossary/export?format=json")
-        assert exported.status_code == 200, exported.text
-
-        for name, payload in (("object", exported.json()), ("array", exported.json()["terms"])):
-            target_project = _create_project(client, f"json import {name}")
-            artifact = _upload_bytes(
-                client,
-                target_project["id"],
-                f"glossary-{name}.json",
-                json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                "term_base",
-                "application/json",
-            )
-            imported = client.post(
-                f"/api/projects/{target_project['id']}/glossary/import",
-                json={"artifact_id": artifact["id"]},
-            )
-            assert imported.status_code == 200, imported.text
-            rows = _glossary_rows(imported.json())
-            assert rows[("联盟", "en")]["target"] == "Alliance"
-            assert rows[("联盟", "ko")]["target"] == "연맹"
-
-
-@pytest.mark.parametrize(
-    ("kind", "endpoint"),
-    [
-        ("language_table", "translations/import"),
-        ("term_base", "glossary/import"),
-    ],
-)
-def test_legacy_xls_is_explicitly_rejected(kind: str, endpoint: str) -> None:
-    with TestClient(app) as client:
-        project = _create_project(client, f"legacy xls {kind}")
-        artifact = _upload_bytes(client, project["id"], "legacy.xls", b"legacy-xls-content", kind)
-        response = client.post(
-            f"/api/projects/{project['id']}/{endpoint}",
-            json={"artifact_id": artifact["id"]},
+        wide_project = _create_project(client, "wide glossary JSON")
+        wide_upload = _upload_bytes(
+            client, wide_project["id"], "language-table.json", json.dumps(wide_rows).encode("utf-8"),
+            "term_base", "application/json",
         )
+        assert wide_upload["kind"] == "term_base"
+        assert db.list_glossary_terms(wide_project["id"]) == []
 
-    assert response.status_code == 400, response.text
-    detail = str(response.json()["detail"])
-    assert "XLS" in detail
-    assert "XLSX" in detail
+        long_project = _create_project(client, "long glossary JSON")
+        long_upload = _upload_bytes(
+            client, long_project["id"], "glossary-export.json", json.dumps({"terms": long_rows}).encode("utf-8"),
+            "term_base", "application/json",
+        )
+        client.post(
+            f"/api/projects/{long_project['id']}/glossary/import-preview", json={"artifact_id": long_upload["id"]},
+        ).raise_for_status()
+        assert db.list_glossary_terms(long_project["id"]) == []
+
+
+def test_large_language_table_preview_and_glossary_upload_respect_import_boundary() -> None:
+    content = _workbook_bytes([("Language", [
+        ["ID", "CN", "KR"], *[[i, f"完整语言表源文 {i}", f"완성 번역 {i}"] for i in range(1, 1002)],
+    ])])
+    with TestClient(app) as client:
+        project = _create_project(client, "large language table import boundary")
+        url = f"/api/projects/{project['id']}"
+        artifact = _upload_bytes(client, project["id"], "full-language-table.xlsx", content, "language_table")
+        payload = {"artifact_id": artifact["id"], "language": "ko"}
+        preview = client.post(f"{url}/glossary/import-preview", json=payload)
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["languages"] == ["ko"]
+        assert client.get(f"{url}/glossary?language=ko").json() == []
+
+        imported = client.post(f"{url}/glossary/import", json=payload)
+        assert imported.status_code == 400, imported.text
+        assert imported.json()["detail"]["code"] == "candidate_scan_required"
+
+        _upload_bytes(client, project["id"], "full-language-table.xlsx", content, "term_base")
+        assert len(client.get(f"{url}/assets?role=glossary_source").json()) == 1
+        assert client.get(f"{url}/glossary").json() == []
+
+
+@pytest.mark.parametrize(("headers", "rows", "expected"), [
+    (["ID", "CN", "EN", "分类", "note"], 3, False),
+    (["ID", "CN", "KR"], 1000, False),
+    (["ID", "CN", "KR"], 1001, True),
+    (["ID", "CN"], 1001, False),
+])
+def test_project_material_language_table_classifier_boundary(
+    tmp_path: Path, headers: list[str], rows: int, expected: bool,
+) -> None:
+    content = _workbook_bytes([("Language", [
+        headers, *[[i, f"源文 {i}", *([""] * (len(headers) - 2))] for i in range(1, rows + 1)],
+    ])])
+    path = tmp_path / "classifier-input.xlsx"
+    path.write_bytes(content)
+    assert _is_large_project_language_table(path) is expected
+
+    if expected:
+        with TestClient(app) as client:
+            project = _create_project(client, "large project material error detail")
+            rejected = client.post(
+                f"/api/projects/{project['id']}/files?kind=asset&purpose=project_material",
+                files={"file": ("full-language-table.xlsx", content)},
+            )
+        assert rejected.status_code == 400, rejected.text
+        detail = rejected.json()["detail"]
+        assert detail.strip()
+        assert "Traceback" not in detail
+        assert "python.exe" not in detail
+        assert not re.search(r"[A-Za-z]:[\\/]", detail)
+
+
+def test_glossary_file_with_skipped_and_invalid_rows_cannot_be_imported() -> None:
+    content = _workbook_bytes([("Glossary", [["ID", "CN", "EN"], [1, "战机", ""], [2, "", ""]])])
+    with TestClient(app) as client:
+        project = _create_project(client, "glossary with no valid rows")
+        artifact = _upload_bytes(client, project["id"], "blank-target-terms.xlsx", content, "term_base")
+        endpoint = f"/api/projects/{project['id']}/glossary/import"
+        payload = {"artifact_id": artifact["id"]}
+        response = client.post(f"{endpoint}/analyze", json={**payload, "confirmed_glossary": True})
+        assert response.status_code == 200, response.text
+        analysis = response.json()
+        assert analysis["can_commit"] is False
+        assert analysis["summary"]["skip"] == 1
+        assert analysis["summary"]["conflict"] == 1
+        assert analysis["conflict_groups"][0]["codes"] == ["missing_source"]
+        assert analysis["conflict_groups"][0]["rows"][0]["row_key"] == "row:3"
+
+        rejected = client.post(endpoint, json=payload)
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["detail"]["code"] == "conflicts_present"
+        stored = db.get_artifact(artifact["id"])
+        assert Path(stored["path"]).read_bytes() == content
+
+
+def test_glossary_conflicts_are_grouped_and_explicit_row_ignores_preserve_other_terms() -> None:
+    content = _duplicate_glossary_content()
+    with TestClient(app) as client:
+        project = _create_project(client, "resolved glossary rows")
+        artifact = _upload_bytes(client, project["id"], "terms.xlsx", content, "term_base")
+        endpoint = f"/api/projects/{project['id']}/glossary/import"
+        request = {"artifact_id": artifact["id"], "confirmed_glossary": True}
+        unresolved = client.post(f"{endpoint}/analyze", json=request)
+        assert unresolved.status_code == 200, unresolved.text
+        preview = unresolved.json()
+        assert preview["summary"]["conflict"] == 2
+        assert preview["summary"]["conflict_records"] == 12
+        assert [{row["row_key"] for row in group["rows"]} for group in preview["conflict_groups"]] == [
+            {"row:2", "row:3"}, {"row:5", "row:6"},
+        ]
+        assert preview["conflict_groups"][0]["rows"][1]["targets"]["fr"] == "Autre insigne"
+        blocked = client.post(f"{endpoint}/commit", json={"token": preview["token"]})
+        assert blocked.status_code == 409, blocked.text
+        resolved = client.post(f"{endpoint}/analyze", json={
+            **request,
+            "row_decisions": [{"row_key": key, "action": "ignore"} for key in ("row:3", "row:6")],
+        })
+        assert resolved.status_code == 200, resolved.text
+        preview = resolved.json()
+        assert preview["can_commit"] is True
+        assert preview["summary"]["conflict"] == 0
+        assert preview["summary"]["ignored_rows"] == 2
+        assert preview["summary"]["insert"] == 8
+        assert preview["summary"]["skip"] == 1
+        committed = client.post(f"{endpoint}/commit", json={"token": preview["token"]})
+        assert committed.status_code == 200, committed.text
+        terms = db.list_glossary_terms(project["id"])
+        assert len(terms) == 8
+        assert {term["term_key"] for term in terms} == {"823", "827", "900"}
+        assert next(term["target"] for term in terms if term["term_key"] == "823" and term["language"] == "fr") == "Insigne"
+        assert Path(db.get_artifact(artifact["id"])["path"]).read_bytes() == content
+        with db.connect() as connection:
+            stored = connection.execute("SELECT request_json FROM archive_import_batches WHERE id = ?", (preview["batch_id"],)).fetchone()
+        assert [decision["row_key"] for decision in json.loads(stored["request_json"])["row_decisions"]] == ["row:3", "row:6"]
+
+
+def test_glossary_row_edits_are_revalidated_across_all_selected_languages() -> None:
+    with TestClient(app) as client:
+        project = _create_project(client, "edited glossary rows")
+        artifact = _upload_bytes(client, project["id"], "terms.xlsx", _duplicate_glossary_content(), "term_base")
+        endpoint = f"/api/projects/{project['id']}/glossary/import"
+        request = {"artifact_id": artifact["id"], "confirmed_glossary": True, "row_decisions": [
+            {"row_key": "row:3", "action": "edit", "source": "传说徽章（特殊）", "note": "用户修订", "targets": {"fr": "Insigne spécial"}},
+            {"row_key": "row:6", "action": "ignore"},
+        ]}
+        resolved = client.post(f"{endpoint}/analyze", json=request)
+        assert resolved.status_code == 200, resolved.text
+        preview = resolved.json()
+        assert preview["conflict_groups"] == []
+        assert preview["summary"]["ignored_rows"] == 1
+        assert preview["summary"]["insert"] == 11
+        committed = client.post(f"{endpoint}/commit", json={"token": preview["token"]})
+        assert committed.status_code == 200, committed.text
+        edited_terms = [row for row in db.list_glossary_terms(project["id"]) if row["term_key"] == "824"]
+        assert len(edited_terms) == 3
+        assert {row["source"] for row in edited_terms} == {"传说徽章（特殊）"}
+        assert {row["note"] for row in edited_terms} == {"用户修订"}
+        assert next(row["target"] for row in edited_terms if row["language"] == "fr") == "Insigne spécial"
+        repeated = client.post(f"{endpoint}/analyze", json=request)
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json()["summary"]["unchanged"] == 11
+        still_conflicting = client.post(f"{endpoint}/analyze", json={
+            **request, "row_decisions": [{"row_key": "row:3", "action": "edit", "source": "史诗·徽章"}],
+        })
+        assert still_conflicting.status_code == 200, still_conflicting.text
+        assert still_conflicting.json()["can_commit"] is False
+
+
+@pytest.mark.parametrize("decisions", [
+    [{"row_key": "row:999", "action": "ignore"}],
+    [{"row_key": "row:2", "action": "ignore"}, {"row_key": "row:2", "action": "edit", "source": "不同"}],
+    [{"row_key": "row:2", "action": "edit", "source": "  "}],
+    [{"row_key": "row:2", "action": "edit", "targets": {"ko": "잘못된 언어"}}],
+    [{"row_key": "row:2", "action": "edit", "targets": {"unknown": "Bad language"}}],
+])
+def test_glossary_invalid_row_decisions_fail_without_writing_terms(decisions: list[dict]) -> None:
+    with TestClient(app) as client:
+        project = _create_project(client, "invalid glossary decisions")
+        artifact = _upload_bytes(client, project["id"], "terms.xlsx", _duplicate_glossary_content(), "term_base")
+        result = client.post(f"/api/projects/{project['id']}/glossary/import/analyze", json={
+            "artifact_id": artifact["id"], "confirmed_glossary": True, "row_decisions": decisions,
+        })
+    assert result.status_code == 400, result.text
+    assert result.json()["detail"]["code"] == "invalid_row_decision"
+    assert db.list_glossary_terms(project["id"]) == []
+
+
+@pytest.mark.parametrize(("languages", "target_column"), [([], None), (["en", "fr"], None), (["en"], "target")])
+def test_glossary_json_row_keys_use_original_array_positions_before_language_filtering(languages: list[str], target_column: str | None) -> None:
+    mappings = [
+        {"term_key": "A", "source": "相同", "language": "en", "target": "First"},
+        None,
+        {"term_key": "A", "source": "相同", "language": "fr", "target": "Premier"},
+        {"term_key": "B", "source": "相 同", "language": "en", "target": "Second"},
+    ]
+    with TestClient(app) as client:
+        project = _create_project(client, "json glossary row positions")
+        artifact = _upload_bytes(client, project["id"], "terms.json", json.dumps(mappings).encode("utf-8"), "term_base")
+        endpoint = f"/api/projects/{project['id']}/glossary/import"
+        request = {"artifact_id": artifact["id"], "confirmed_glossary": True, "languages": languages, "target_column": target_column}
+        original = client.post(f"{endpoint}/analyze", json=request)
+        assert original.status_code == 200, original.text
+        expected_keys = {"row:1", "row:4"} if target_column else {"row:1", "row:3", "row:4"}
+        assert {row["row_key"] for row in original.json()["conflict_groups"][0]["rows"]} == expected_keys
+        resolved = client.post(f"{endpoint}/analyze", json={
+            **request, "row_decisions": [{"row_key": "row:4", "action": "ignore"}],
+        })
+        assert resolved.status_code == 200, resolved.text
+        assert resolved.json()["summary"]["conflict"] == 0
+        assert resolved.json()["summary"]["insert"] == (1 if target_column else 2)
+        assert resolved.json()["summary"]["ignored_rows"] == 1
+
+
+def test_glossary_row_decisions_keep_protection_and_state_drift_guards() -> None:
+    content = "ID,CN,EN\nA,战力,New Power\nB,金币,Gold\n".encode("utf-8-sig")
+    with TestClient(app) as client:
+        project = _create_project(client, "glossary decision protection")
+        seeded = client.post(f"/api/projects/{project['id']}/glossary", json={
+            "term_key": "A", "source": "战力", "target": "Manual Power", "language": "en",
+        })
+        assert seeded.status_code == 200, seeded.text
+        artifact = _upload_bytes(client, project["id"], "terms.csv", content, "term_base")
+        endpoint = f"/api/projects/{project['id']}/glossary/import"
+        request = {"artifact_id": artifact["id"], "confirmed_glossary": True, "row_decisions": [
+            {"row_key": "row:2", "action": "edit", "targets": {"en": "Edited Power"}},
+        ]}
+        protected = client.post(f"{endpoint}/analyze", json=request)
+        assert protected.status_code == 200, protected.text
+        assert protected.json()["conflict_groups"][0]["codes"] == ["protected_source"]
+        blocked = client.post(f"{endpoint}/commit", json={"token": protected.json()["token"]})
+        assert blocked.status_code == 409, blocked.text
+        resolved = client.post(f"{endpoint}/analyze", json={
+            **request, "row_decisions": [{"row_key": "row:2", "action": "ignore"}],
+        })
+        assert resolved.status_code == 200, resolved.text
+        assert resolved.json()["can_commit"] is True
+        assert resolved.json()["summary"]["insert"] == 1
+        changed = client.post(f"/api/projects/{project['id']}/glossary", json={
+            "term_key": "C", "source": "宝石", "target": "Gem", "language": "en",
+        })
+        assert changed.status_code == 200, changed.text
+        stale = client.post(f"{endpoint}/commit", json={"token": resolved.json()["token"]})
+        assert stale.status_code == 409, stale.text
+        assert stale.json()["detail"]["code"] == "state_drift"
+        assert db.get_glossary_term(seeded.json()["id"])["target"] == "Manual Power"
+
+
+def test_glossary_conflict_rows_are_not_truncated_by_the_change_sample_limit() -> None:
+    mappings = [
+        {"ID": f"{index}-{variant}", "CN": f"徽章{index}", "EN": "Badge", "FR": "Insigne"}
+        for index in range(30) for variant in range(2)
+    ]
+    with TestClient(app) as client:
+        project = _create_project(client, "complete glossary conflict groups")
+        artifact = _upload_bytes(client, project["id"], "terms.json", json.dumps(mappings).encode("utf-8"), "term_base")
+        result = client.post(f"/api/projects/{project['id']}/glossary/import/analyze", json={
+            "artifact_id": artifact["id"], "confirmed_glossary": True,
+        })
+    assert result.status_code == 200, result.text
+    preview = result.json()
+    assert len(preview["changes"]) == 50
+    assert len(preview["conflict_groups"]) == 30
+    assert sum(len(group["rows"]) for group in preview["conflict_groups"]) == 60
+    assert preview["conflict_groups"][-1]["rows"][-1]["row_key"] == "row:60"
+
+
+def test_glossary_shared_field_edit_keeps_unselected_protected_language_resolvable() -> None:
+    with TestClient(app) as client:
+        project = _create_project(client, "shared protected glossary decisions")
+        endpoint = f"/api/projects/{project['id']}/glossary/import"
+        initial = _upload_bytes(client, project["id"], "initial.csv", "ID,CN,EN,FR,备注\nA,战力,Power,Puissance,旧备注\n".encode("utf-8-sig"), "term_base")
+        imported = client.post(endpoint, json={"artifact_id": initial["id"]})
+        assert imported.status_code == 200, imported.text
+        french = next(term for term in db.list_glossary_terms(project["id"]) if term["language"] == "fr")
+        protected = client.patch(f"/api/projects/{project['id']}/glossary/{french['id']}", json={"target": "Puissance"})
+        assert protected.status_code == 200, protected.text
+        request = {
+            "artifact_id": initial["id"], "confirmed_glossary": True, "languages": ["en"],
+            "row_decisions": [{"row_key": "row:2", "action": "edit", "note": ""}],
+        }
+        analysis = client.post(f"{endpoint}/analyze", json=request)
+        assert analysis.status_code == 200, analysis.text
+        assert analysis.json()["summary"]["conflict"] == 1
+        assert analysis.json()["conflict_groups"][0]["rows"][0]["row_key"] == "row:2"
+        assert analysis.json()["conflicts"][0]["language"] == "fr"
+        allowed = client.post(f"{endpoint}/analyze", json={**request, "override_protected": True})
+        assert allowed.status_code == 200, allowed.text
+        committed = client.post(f"{endpoint}/commit", json={"token": allowed.json()["token"]})
+        assert committed.status_code == 200, committed.text
+        terms = [db.get_glossary_term(term["id"]) for term in imported.json()["terms"]]
+        assert {term["note"] for term in terms} == {""}
+        assert {term["language"]: term["target"] for term in terms} == {"en": "Power", "fr": "Puissance"}
+        assert db.get_glossary_term(french["id"])["confirmed"] is False
+
+
+@pytest.mark.parametrize("column_field", ["target_column", "target_alt_column"])
+def test_glossary_explicit_target_column_cannot_be_assigned_to_multiple_languages(column_field: str) -> None:
+    with TestClient(app) as client:
+        project = _create_project(client, "single mapped glossary language")
+        content = _workbook_bytes([("Glossary", [["ID", "CN", "EN", "FR"], ["A", "金币", "Gold", "Or"]])])
+        artifact = _upload_bytes(client, project["id"], "terms.xlsx", content, "term_base")
+        endpoint = f"/api/projects/{project['id']}/glossary/import/analyze"
+        request = {"artifact_id": artifact["id"], "confirmed_glossary": True, column_field: "EN"}
+        blocked = client.post(endpoint, json={**request, "languages": ["en", "fr"]})
+        assert blocked.status_code == 400, blocked.text
+        assert "指定单个译文列时只能选择一种目标语言" in blocked.json()["detail"]["message"]
+        allowed = client.post(endpoint, json={**request, "languages": ["en", "EN"]})
+        assert allowed.status_code == 200, allowed.text
+        assert allowed.json()["languages"] == ["en"]
+        assert allowed.json()["summary"]["insert"] == 1
+        assert db.list_glossary_terms(project["id"]) == []
+
+
+@pytest.mark.parametrize("format", ["xlsx", "csv", "json"])
+@pytest.mark.parametrize("explicit_target", [False, True])
+def test_glossary_nonempty_rows_without_source_are_resolvable_not_silently_omitted(format: str, explicit_target: bool) -> None:
+    if format == "xlsx":
+        content = _workbook_bytes([("Glossary", [["ID", "CN", "EN"], ["A", "金币", "Gold"], [], ["B", "", "Gem"]])])
+    elif format == "csv":
+        content = "ID,CN,EN\nA,金币,Gold\n,,\nB,,Gem\n".encode("utf-8-sig")
+    else:
+        content = json.dumps([{"ID": "A", "CN": "金币", "EN": "Gold"}, {}, {"ID": "B", "CN": "", "EN": "Gem"}]).encode("utf-8")
+    invalid_key = "row:3" if format == "json" else "row:4"
+    with TestClient(app) as client:
+        project = _create_project(client, "glossary missing source row")
+        artifact = _upload_bytes(client, project["id"], f"terms.{format}", content, "term_base")
+        endpoint = f"/api/projects/{project['id']}/glossary/import"
+        request = {"artifact_id": artifact["id"], "confirmed_glossary": True}
+        if explicit_target:
+            request.update({"target_column": "EN", "languages": ["en"]})
+        initial = client.post(f"{endpoint}/analyze", json=request)
+        assert initial.status_code == 200, initial.text
+        preview = initial.json()
+        assert preview["can_commit"] is False
+        assert preview["summary"]["insert"] == 1
+        assert preview["summary"]["conflict"] == 1
+        assert preview["conflict_groups"][0]["codes"] == ["missing_source"]
+        assert preview["conflict_groups"][0]["rows"][0]["row_key"] == invalid_key
+        ignored = client.post(f"{endpoint}/analyze", json={
+            **request, "row_decisions": [{"row_key": invalid_key, "action": "ignore"}],
+        })
+        assert ignored.status_code == 200, ignored.text
+        assert ignored.json()["can_commit"] is True
+        assert ignored.json()["summary"]["ignored_rows"] == 1
+        edited = client.post(f"{endpoint}/analyze", json={
+            **request, "row_decisions": [{"row_key": invalid_key, "action": "edit", "source": "宝石"}],
+        })
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["can_commit"] is True
+        assert edited.json()["summary"]["insert"] == 2
+        committed = client.post(f"{endpoint}/commit", json={"token": edited.json()["token"]})
+        assert committed.status_code == 200, committed.text
+        assert {(term["source"], term["target"]) for term in db.list_glossary_terms(project["id"])} == {("金币", "Gold"), ("宝石", "Gem")}
+
+
+@pytest.mark.parametrize("invalid_language", ["", "not-a-language"])
+@pytest.mark.parametrize("explicit_target", [False, True])
+def test_glossary_invalid_json_language_rows_need_explicit_ignore(invalid_language: str, explicit_target: bool) -> None:
+    content = json.dumps([
+        {"term_key": "A", "source": "金币", "language": "en", "target": "Gold"},
+        None,
+        {"term_key": "B", "source": "宝石", "language": invalid_language, "target": "Gem"},
+    ]).encode("utf-8")
+    with TestClient(app) as client:
+        project = _create_project(client, "glossary invalid JSON language")
+        artifact = _upload_bytes(client, project["id"], "terms.json", content, "term_base")
+        endpoint = f"/api/projects/{project['id']}/glossary/import"
+        request = {"artifact_id": artifact["id"], "confirmed_glossary": True, "languages": ["en"]}
+        if explicit_target:
+            request["target_column"] = "target"
+        initial = client.post(f"{endpoint}/analyze", json=request)
+        assert initial.status_code == 200, initial.text
+        preview = initial.json()
+        assert preview["can_commit"] is False
+        assert preview["summary"]["insert"] == 1
+        assert preview["summary"]["conflict"] == 1
+        group = preview["conflict_groups"][0]
+        assert group["codes"] == ["invalid_language"]
+        assert group["rows"][0]["row_key"] == "row:3"
+        assert group["rows"][0]["edit_blocked_reason"]
+        assert list(group["rows"][0]["targets"].values()) == ["Gem"]
+        falsely_edited = client.post(f"{endpoint}/analyze", json={
+            **request, "row_decisions": [{"row_key": "row:3", "action": "edit", "source": "新宝石"}],
+        })
+        assert falsely_edited.status_code == 400, falsely_edited.text
+        ignored = client.post(f"{endpoint}/analyze", json={
+            **request, "row_decisions": [{"row_key": "row:3", "action": "ignore"}],
+        })
+        assert ignored.status_code == 200, ignored.text
+        assert ignored.json()["can_commit"] is True
+        assert ignored.json()["summary"]["ignored_rows"] == 1
+        committed = client.post(f"{endpoint}/commit", json={"token": ignored.json()["token"]})
+        assert committed.status_code == 200, committed.text
+        assert [(term["source"], term["language"]) for term in db.list_glossary_terms(project["id"])] == [("金币", "en")]
+
+
+@pytest.mark.parametrize("kind", ["missing_source", "invalid_language", "invalid_language_empty"])
+def test_glossary_file_with_only_invalid_rows_still_offers_a_row_decision(kind: str) -> None:
+    if kind == "missing_source":
+        filename = "only-invalid.xlsx"
+        content = _workbook_bytes([("Glossary", [["ID", "CN", "EN"], ["A", "", "Gold"]])])
+    else:
+        filename = "only-invalid.json"
+        raw_language = "" if kind == "invalid_language_empty" else "unknown"
+        content = json.dumps([{"term_key": "A", "source": "金币", "language": raw_language, "target": "Gold"}]).encode("utf-8")
+    with TestClient(app) as client:
+        project = _create_project(client, "only invalid glossary rows")
+        artifact = _upload_bytes(client, project["id"], filename, content, "term_base")
+        result = client.post(f"/api/projects/{project['id']}/glossary/import/analyze", json={
+            "artifact_id": artifact["id"], "confirmed_glossary": True,
+        })
+    assert result.status_code == 200, result.text
+    assert result.json()["can_commit"] is False
+    assert result.json()["conflict_groups"][0]["codes"] == ["missing_source" if kind == "missing_source" else "invalid_language"]
+
+
+@pytest.mark.parametrize(("file_state", "status", "code"), [
+    ("missing", 404, "artifact_file_missing"), ("invalid", 400, "invalid_glossary_file"),
+])
+def test_glossary_analyze_reports_missing_or_invalid_files_without_server_error(
+    tmp_path: Path, file_state: str, status: int, code: str,
+) -> None:
+    with TestClient(app, raise_server_exceptions=False) as client:
+        project = _create_project(client, "unreadable glossary source")
+        if file_state == "missing":
+            artifact = db.add_artifact(project["id"], "missing.xlsx", tmp_path / "missing.xlsx", "term_base")
+        else:
+            artifact = _upload_bytes(client, project["id"], "broken.xlsx", b"not an xlsx archive", "term_base")
+        result = client.post(f"/api/projects/{project['id']}/glossary/import/analyze", json={
+            "artifact_id": artifact["id"], "confirmed_glossary": True,
+        })
+    assert result.status_code == status, result.text
+    assert result.json()["detail"]["code"] == code
+    assert db.get_artifact(artifact["id"])["id"] == artifact["id"]

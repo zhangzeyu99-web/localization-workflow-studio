@@ -743,6 +743,18 @@ a { color: var(--c-indigo-300); text-decoration: none; }
 }
 .edit-panel .card { margin-top: 14px; }
 .glossary-tools-panel { margin-bottom: 16px; }
+.manual-add-fields {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.manual-add-form > .info-line {
+  margin: 8px 12px 0;
+}
+.manual-add-fields .language-inline-select > span {
+  flex-shrink: 0;
+}
 .glossary-form {
   display: grid;
   grid-template-columns: .6fr 1fr 1fr 1fr .8fr 1fr auto;
@@ -2427,6 +2439,24 @@ input:focus, textarea:focus, select:focus { border-color: var(--c-purple-500); }
 .quick-delivery-files .btn {
   max-width: 100%;
   overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: left;
+}
+.quick-delivery-files .btn svg {
+  flex-shrink: 0;
+}
+.quick-completed-info {
+  margin-top: 16px;
+}
+.quick-completed-info > summary {
+  cursor: pointer;
+  margin-bottom: 12px;
+}
+.quick-reference-item {
+  margin-top: 8px;
+}
+#quick-qa-restriction {
+  margin-top: 8px;
 }
 .quick-history-card {
   min-width: 0;
@@ -2733,7 +2763,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--c-purple-500); }
 }
 .announcement-terms-summary {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   margin-top: 10px;
 }
@@ -2781,7 +2811,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--c-purple-500); }
 }
 .announcement-more-grid {
   display: grid;
-  grid-template-columns: minmax(220px, 300px) 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   margin-top: 12px;
 }

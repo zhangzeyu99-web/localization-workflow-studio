@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from app.workflow.large_text import _check_required_terms, pair_integrity_issues
+from app.workflow.large_text import _check_required_terms, cache_lint_rows, pair_integrity_issues
 from app.workflow.jsonl_helpers import read_jsonl
 
 
@@ -89,6 +89,30 @@ def test_generated_product_pair_and_term_rules_match_canonical(canonical_results
         _check_required_terms(actual, _term_row(source, term, category), "one", "EN", target)
         assert actual == canonical_results["terms"][index]
         assert bool(actual) is missing
+
+
+@pytest.mark.parametrize(("targets", "hard_blockers"), [
+    (("Reward 100,000", "Reward 1231000"), 0),
+    (("Reward 100,020", "Reward 1231005"), 2),
+])
+def test_cache_lint_matches_canonical_for_quantity_multipliers(tmp_path, targets, hard_blockers):
+    rows = [
+        {"id": "k", "source": "奖励 100K", "translations": {"EN": targets[0]}},
+        {"id": "wan", "source": "奖励 123.1万", "translations": {"EN": targets[1]}},
+    ]
+    cache = tmp_path / "cache.jsonl"
+    cache.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+    canonical = _canonical(
+        """import json, sys
+from pathlib import Path
+from utils.large_text_multilingual_gate import cache_lint
+print(json.dumps(cache_lint(Path(json.load(sys.stdin)), target_langs=['EN'])))
+""", str(cache),
+    )
+    product = cache_lint_rows(rows, target_languages=["en"])
+    assert product["hard_blockers"] == canonical["hard_blockers"] == hard_blockers
+    if hard_blockers:
+        assert product["hard_by_type"]["number_missing"] == 2
 
 
 def test_generated_rules_are_current_and_exclude_workbook_io():

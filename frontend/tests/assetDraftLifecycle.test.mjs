@@ -71,8 +71,8 @@ test('glossary editing loads newly displayed languages without clearing existing
   let saved
   const props = {
     row: { source_key: 'hero', term_key: '1', source: '勇者', category: '', note: '', translations: { en }, conflicts: [] },
-    visibleLanguages: ['en'], selectedLanguage: 'en',
-    onSave: async (row, draft, languages) => { saved = { row, draft, languages }; return true },
+    revision: 'v1', visibleLanguages: ['en'], selectedLanguage: 'en',
+    onSave: async (row, draft, languages) => { saved = { row, draft, languages }; return 'saved' },
   }
   button(render(props), '编辑').props.onClick()
   nodes(render(props), 'input')[2].props.onChange({ target: { value: 'Hero edited' } })
@@ -91,7 +91,7 @@ test('glossary editing loads newly displayed languages without clearing existing
 test('glossary hiding and showing an edited language retains its draft', () => {
   const render = renderRow('../src/components/assets/ProjectAssetTabs.tsx', 'WideGlossaryTermRowImpl')
   const en = { target: 'Hero', record: { id: 'en-1' } }, fr = { target: 'Héros', record: { id: 'fr-1' } }
-  const props = { row: { source_key: 'hero', source: '勇者', translations: { en, fr }, conflicts: [] }, visibleLanguages: ['en', 'fr'], selectedLanguage: 'en' }
+  const props = { row: { source_key: 'hero', source: '勇者', translations: { en, fr }, conflicts: [] }, revision: 'v1', visibleLanguages: ['en', 'fr'], selectedLanguage: 'en' }
   button(render(props), '编辑').props.onClick()
   nodes(render(props), 'input')[3].props.onChange({ target: { value: 'Héros édité' } })
   props.row = { ...props.row, translations: { en } }

@@ -1,7 +1,14 @@
-import type { Run } from '../types'
+import { artifactFileName } from './artifacts'
+import type { Artifact, Run } from '../types'
 
 const TERMINAL_STATES = new Set(['delivered', 'canceled', 'abandoned', 'closed'])
 const ACTIVE_STATUSES = new Set(['running', 'queued'])
+
+export function quickTaskQaBlockReason(artifact: Artifact | null): string {
+  return artifact && /\.(txt|md|markdown)$/i.test(artifactFileName(artifact))
+    ? '纯文本支持翻译；校对请上传包含原文和已有译文的语言表。'
+    : ''
+}
 
 export type QuickTaskGroup = {
   id: string
