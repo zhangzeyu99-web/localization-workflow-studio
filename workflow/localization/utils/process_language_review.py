@@ -39,7 +39,7 @@ class RowState:
         'short_text_length_policy', 'short_text_source_len',
         'short_text_target_len', 'short_text_budget',
         'name_type', 'name_policy',
-        'source_mode', 'reference_en', 'reference_en_status',
+        'source_mode', 'reference_en', 'reference_en_status', 'text_type',
     )
 
     def __init__(self, row_id: RowId, original: str, translation: str):
@@ -64,6 +64,7 @@ class RowState:
         self.source_mode = 'cn'
         self.reference_en = ''
         self.reference_en_status = 'not_requested'
+        self.text_type = ''
 
 
 def _coerce_row_id(value) -> RowId | None:
@@ -241,6 +242,7 @@ def _run_readability_checks(states: dict[RowId, RowState], lang: str):
             original=state.original,
             translation=state.fixed_translation,
             lang=lang,
+            text_type=state.text_type or state.name_type,
         ):
             state.issues.append(issue)
             state.needs_human_review = True
@@ -304,6 +306,7 @@ def rerun_quality_review(
         new_state.source_mode = state.source_mode
         new_state.reference_en = state.reference_en
         new_state.reference_en_status = state.reference_en_status
+        new_state.text_type = state.text_type
         refreshed[row_id] = new_state
 
     _run_surface_fixes(refreshed, auto_fix=True, lang=lang)

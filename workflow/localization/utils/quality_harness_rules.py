@@ -10,6 +10,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 
+from utils.language_config import normalize_language_code
 from utils.readability_checker import check_readability
 from utils.punctuation_policy import FULLWIDTH_PATTERN, punctuation_issues
 from utils.term_checker import check_chinese_residue, check_term_hit
@@ -45,6 +46,8 @@ DEFAULT_HARD_ISSUES = {
     'excel_text_too_long',
     'excel_escape_literal',
     'markup_binding_mismatch',
+    'translation_error_value',
+    'known_semantic_regression',
     *JSON_HARD_ISSUES,
     'number_missing',
     'semantic_entity_number_missing',
@@ -106,21 +109,26 @@ class HarnessResult:
         }
 
 
-def check_row(row_id, source: str, translation: str, lang: str = 'en', punctuation_mode: str | None = None, *, text_type: str = '') -> list[CheckResult]:
+def check_row(row_id, source: str, translation: str, lang: str = 'en', punctuation_mode: str | None = None,
+              *, text_type: str = '') -> list[CheckResult]:
     """Run all row-level hard gates used by the harness."""
     results: list[CheckResult] = []
     source = str(source or '')
     translation = str(translation or '')
 
     results.extend(check_variables(row_id, source, translation))
-    from utils.large_text_multilingual_gate import pair_integrity_issues
+    from utils.large_text_multilingual_gate import pair_integrity_issues, protected_tokens
     for issue_type, detail in pair_integrity_issues({'cn': source}, lang, translation, punctuation_mode):
         if issue_type in {'translation_not_text', 'invalid_xml_character', 'excel_text_too_long', 'excel_escape_literal', 'markup_binding_mismatch',
-                          'number_missing', 'newline_mismatch', *JSON_HARD_ISSUES} and not any(r.check_type == issue_type for r in results):
+                          'translation_error_value', 'known_semantic_regression', 'number_missing', 'newline_mismatch', *JSON_HARD_ISSUES} and not any(r.check_type == issue_type for r in results):
             results.append(CheckResult(row_id, issue_type, 'error', detail, source, translation))
     for issue_type, detail in quantity_issues(source, translation, lang) + semantic_constraint_issues(source, translation, lang):
         results.append(CheckResult(row_id, issue_type, 'error', detail, source, translation))
-    results.extend(check_chinese_residue(row_id, translation, lang=lang))
+    prose_translation = translation
+    for token in protected_tokens({'cn': source}):
+        if CJK_PATTERN.search(token):
+            prose_translation = prose_translation.replace(token, '')
+    results.extend(check_chinese_residue(row_id, prose_translation, lang=lang))
     results.extend(check_readability(row_id, source, translation, lang=lang, text_type=text_type))
     results.extend(_check_surface_regressions(row_id, source, translation, lang=lang, punctuation_mode=punctuation_mode))
 
@@ -326,10 +334,11 @@ def _check_person_name_terms(
     source: str,
     translation: str,
     person_name_terms: list[tuple[str, str]],
+    lang: str = '',
 ) -> list[CheckResult]:
     results: list[CheckResult] = []
     for cn_name, expected in _matched_person_name_terms(source, person_name_terms):
-        if _contains_expected_person_name(translation, expected):
+        if _contains_expected_person_name(translation, expected, lang=lang):
             continue
         results.append(_issue(
             row_id,
@@ -362,11 +371,19 @@ def _matched_person_name_terms(
     return matches
 
 
-def _contains_expected_person_name(translation: str, expected: str) -> bool:
+def _contains_expected_person_name(translation: str, expected: str, lang: str = '') -> bool:
     expected = str(expected or '').strip()
     if not expected:
         return True
-    pattern = re.compile(rf"(?<![A-Za-z]){re.escape(expected)}(?:'s)?(?![A-Za-z])")
+    normalized_lang = normalize_language_code(lang) if lang else ''
+    if normalized_lang == 'de':
+        if expected[-1].lower() in {'s', 'ß', 'x', 'z'}:
+            suffix = r"(?:['’]s|['’])?"
+        else:
+            suffix = r"(?:['’]s|s)?"
+    else:
+        suffix = r"(?:['’]s)?"
+    pattern = re.compile(rf"(?<![A-Za-zÀ-ÖØ-öø-ÿ]){re.escape(expected)}{suffix}(?![A-Za-zÀ-ÖØ-öø-ÿ])")
     return bool(pattern.search(str(translation or '')))
 
 

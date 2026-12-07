@@ -22,6 +22,7 @@ from openpyxl import load_workbook
 from utils.punctuation_policy import punctuation_issues
 from utils.quantity_guard import quantity_issues, visible_text, WORDS
 from utils.review_findings import unresolved_review_detail
+from utils.relay_wire_integrity import wire_markers_changed
 from utils.semantic_constraints import semantic_constraint_issues
 from utils.language_config import target_header_candidates
 from utils.structured_text_template import json_structure_issues
@@ -29,10 +30,19 @@ from utils.structured_text_template import json_structure_issues
 
 TOKEN_RE = re.compile(r"\\n|<@\d+>|\{[^{}\s]+\}|%[sdif]|##\d+|#[A-Za-z]\d*#|</?[A-Za-z][^>\s]*[^>]*>|\[[A-Za-z0-9_:/#=.,-]+\]")
 CJK_RE = re.compile(r"[\u3400-\u9fff]")
+SOURCE_ANGLE_NAME_RE = re.compile(r"<(?=[^<>]*[\u3400-\u9fff])[\w \u00b7'\u2019-]+>")
+_NAME_WORD = r"[^\W\d_]+(?:['\u2019-][^\W\d_]+)*"
+TARGET_ANGLE_NAME_RE = re.compile(rf"<{_NAME_WORD}(?: +{_NAME_WORD})+>")
+TECHNICAL_ANGLE_HEAD_RE = re.compile(
+    r"<(?:a|align|alpha|b|br|c|color|cspace|div|font|font-weight|gradient|i|img|indent|line-height|"
+    r"link|lowercase|margin|mark|mspace|nobr|noparse|outline|page|pos|quad|rotate|s|script|size|"
+    r"smallcaps|space|span|sprite|style|sub|sup|u|uppercase|voffset|width)\b",
+    re.I,
+)
 MOJIBAKE_RE = re.compile(r"\ufffd|\x00|\?{3}")
 NUMBER_RE = re.compile(
     # 拉丁扩展及组合重音仍是词的一部分，不能把 Bäume/Mũ 的首字母识别为单位。
-    r"\d+(?:[,.]\d+)?(?:\s*(?:千|万|萬|亿|億|(?i:thousand|million|billion|ribu|rb|juta|miliar|millones|millón|milhao|milhão|milhões|mil|тыс|тысяч|тысяча|тысячи|млн|миллион|миллиона|миллионов|млрд|миллиард|миллиарда|миллиардов)\b\.?|[KkMBWw](?![A-Za-z\u00c0-\u024f\u1e00-\u1eff\u0300-\u036f])))%?"
+    r"\d+(?:[,.]\d+)?(?:\s*(?:千|万|萬|亿|億|(?i:thousand|million|millions|millionen|mio|billion|ribu|rb|juta|miliar|millones|millón|milhao|milhão|milhões|mil|тыс|тысяч|тысяча|тысячи|млн|миллион|миллиона|миллионов|млрд|миллиард|миллиарда|миллиардов)\b\.?|[KkMBWw](?![A-Za-z\u00c0-\u024f\u1e00-\u1eff\u0300-\u036f])))%?"
     r"|\d{1,3}(?:[,. \u00a0\u202f]\d{3})+(?:[,.]\d+)?%?"
     r"|\d+(?:[,.]\d+)?%?"
 )
@@ -46,6 +56,9 @@ WORD_MULTIPLIERS = {
     "тысяча": Decimal("1000"),
     "тысячи": Decimal("1000"),
     "million": Decimal("1000000"),
+    "millions": Decimal("1000000"),
+    "millionen": Decimal("1000000"),
+    "mio": Decimal("1000000"),
     "juta": Decimal("1000000"),
     "millones": Decimal("1000000"),
     "millón": Decimal("1000000"),
@@ -109,7 +122,7 @@ NUMBER_WORDS = {
     "nove": Decimal("9"),
     "dez": Decimal("10"),
 }
-CJK_ALLOWED_LANGS = {"CN", "ZH", "ZH-CN", "JA", "JP"}
+CJK_ALLOWED_LANGS = {"CN", "ZH", "ZH-CN", "ZH-TW", "ZH_TW", "JA", "JP"}
 PROCESS_SUFFIXES = {".jsonl", ".log", ".tmp", ".bak", ".manifest"}
 SOURCE_HEADERS = {"CN", "ZH", "SOURCE", "TEXT", "原文", "中文", "简体中文", "CN配置"}
 SUPPORT_WORKBOOK_NAMES = {"qa摘要.xlsx", "qa_summary.xlsx"}
@@ -359,10 +372,15 @@ def numeric_values(text: str) -> set[Decimal]:
 
 def source_numeric_values(row: dict[str, Any], *, preserve_small: bool = False) -> set[Decimal]:
     src = source_text(row)
-    src = re.sub(r"\d+(?:[,.]\d+)?\s*月", "", src)
+    src = re.sub(r"\d+(?:[,.]\d+)?\s*(?:月|월)", "", src)
     src = re.sub(r"(?<=\d)\.(?=\d点)", " ", src)
+    src = re.sub(r'(?m)^(\s*\d+)\.(?=\d+(?:级|[:：]))',r'\1. ',src)
+    src = re.sub(r'([:：]\d{2}),(?=\d{1,2}[:：])',r'\1;',src)
+    src = re.sub(r'第(\d+(?:[,，、]\d+)+)(?=次|名|天)',lambda match:'第'+re.sub(r'[,，、]',';',match[1]),src)
+    src = re.sub(r'(?<=每天)(\d+(?:[,，、]\d+)+)(?=时|点)',lambda match:re.sub(r'[,，、]',';',match[1]),src)
+    src = re.sub(r'([*×]\d+)(\r?\n)(?=[千万亿億][^\n*]{1,30}\*)',r'\1;\2',src)
     # In CN item lists, *10,5分钟 separates quantity 10 from the next item.
-    if src.count('*') > 1:
+    if src.count('*') > 1 or re.search(r'\*\d+,\d+[Ww][\u3400-\u9fff]',src):
         src = re.sub(r'(\*\d+),(?=\d+(?:分钟|小时|[KkMWw]))', r'\1;', src)
     values = numeric_values(src)
     if CJK_RE.search(src) and not preserve_small:
@@ -376,7 +394,7 @@ def source_numeric_values(row: dict[str, Any], *, preserve_small: bool = False) 
             )
         }
     reference_en = str(row.get("reference_en") or "")
-    for left, right in re.findall(r"(?<!\d)(\d+)\s*[-–—]\s*(\d+)(?!\d)", reference_en):
+    for left, right in re.findall(r"(?<![\d:：])(\d+)\s*[-–—]\s*(\d+)(?![\d:：])", reference_en):
         joined = Decimal(left + right)
         if joined in values:
             values.discard(joined)
@@ -496,7 +514,7 @@ def _check_required_terms(issues: list[dict[str, Any]], row: dict[str, Any], key
             if kind in {'soft', 'skip'}:
                 continue
             if kind == 'person':
-                missing = all(_check_person_name_terms(key, source_text(row), target, [(source, variant)])
+                missing = all(_check_person_name_terms(key, source_text(row), target, [(source, variant)], lang=lang.lower())
                               for variant in variants)
             else:
                 entry = {'primary': primary, 'variants': variants,
@@ -519,21 +537,47 @@ def _check_required_terms(issues: list[dict[str, Any]], row: dict[str, Any], key
             add_issue(issues, "term_missing", key, lang, f"required term not used: {source}")
 
 
+def _markup_surfaces(source: str, target: str) -> tuple[str, str, bool]:
+    source_surface, names = SOURCE_ANGLE_NAME_RE.subn(' ', source)
+    if not names:
+        return source, target, False
+
+    def mask_name(match: re.Match[str]) -> str:
+        nonlocal names
+        if not names or TECHNICAL_ANGLE_HEAD_RE.match(match[0]):
+            return match[0]
+        names -= 1
+        return ' '
+
+    # Single-word angle tokens are ambiguous with runtime tags. Only mask plain
+    # multiword names, and only up to the number of source name slots.
+    return source_surface, TARGET_ANGLE_NAME_RE.sub(mask_name, target), True
+
+
 def pair_integrity_issues(row: dict[str, Any], lang: str, target: str, punctuation_mode: str | None = None) -> list[tuple[str, str]]:
     """Shared source/target checks for cache validation and actual file readback."""
     source = source_text(row)
     issues = json_structure_issues(source, target)
+    if wire_markers_changed(source, target):
+        issues.append(('relay_context_marker_mismatch', 'target adds, removes, or reorders relay context markers'))
     from utils.xlsx_translation_writeback import cell_text_issues
     issues.extend(cell_text_issues(target))
+    from utils.localization_quality_policy import TRANSLATION_ERROR_VALUES
+    if target.strip().upper() in TRANSLATION_ERROR_VALUES:
+        issues.append(('translation_error_value', 'target is a spreadsheet error value, not a translation'))
     from utils.structured_text_template import json_punctuation_surface
     issues.extend(punctuation_issues(json_punctuation_surface(source, target), lang, punctuation_mode).items())
-    if lang.upper() not in CJK_ALLOWED_LANGS and CJK_RE.search(target):
+    tokens = protected_tokens(row)
+    prose = target
+    for token in tokens:
+        prose = prose.replace(token, '')
+    if lang.upper() not in CJK_ALLOWED_LANGS and CJK_RE.search(prose):
         issues.append(("cjk_residue", "target still contains CJK ideographs"))
-    if MOJIBAKE_RE.search(target):
+    intentional_questions = bool(re.search(r'[?？]{3}', source))
+    if re.search(r'\ufffd|\x00', target) or ('???' in target and not intentional_questions):
         issues.append(("mojibake", "target contains replacement, null, or repeated question marks"))
     from utils.semantic_regression import known_semantic_regressions
     issues.extend(("known_semantic_regression", detail) for detail in known_semantic_regressions(row, lang, target))
-    tokens = protected_tokens(row)
     source_counts = protected_token_counts(source, tokens)
     target_counts = protected_token_counts(target, tokens, reference=source)
     for token in tokens:
@@ -544,15 +588,16 @@ def pair_integrity_issues(row: dict[str, Any], lang: str, target: str, punctuati
         elif actual > required:
             issues.append(("protected_token_extra", f"extra protected token {token}: expected {required}, got {actual}"))
     source_markup = any(re.match(r"</?[A-Za-z]", token) for token in tokens)
-    readable_angle_names = bool(re.search(r'<[^<>]*[\u3400-\u9fff][^<>]*>', source))
-    if source_markup and not readable_angle_names and not _protected_text_parts(source)[0]:
+    is_json, _ = _protected_text_parts(source)
+    markup_source, markup_target, readable_angle_names = (source, target, False) if is_json else _markup_surfaces(source, target)
+    if (source_markup or readable_angle_names) and not is_json:
         from utils.structured_text_template import _json_token_binding, tokenize_template
         try:
-            if _json_token_binding(tokenize_template(source)) != _json_token_binding(tokenize_template(target)):
+            if _json_token_binding(tokenize_template(markup_source)) != _json_token_binding(tokenize_template(markup_target)):
                 issues.append(('markup_binding_mismatch', 'technical tag order or variable formatting scope changed'))
         except ValueError:
             issues.append(('markup_binding_mismatch', 'unterminated technical tag'))
-    for token in automatic_protected_tokens(target) - set(tokens):
+    for token in automatic_protected_tokens(markup_target) - set(tokens):
         if not is_auto_protected_token(token):
             continue
         if token.startswith(("{", "<@", "%", "#")) or (not source_markup and re.match(r"</?[A-Za-z]", token)):
@@ -561,6 +606,17 @@ def pair_integrity_issues(row: dict[str, Any], lang: str, target: str, punctuati
     source_visible, target_visible = visible_text(source), visible_text(target)
     if base_lang == 'en':
         target_visible = normalize_spelled_multipliers(target_visible)
+    def evening(match):
+        hour=int(match[1])+12
+        return f'{hour}:{match[2]}' if re.search(rf'(?<!\d){hour}[:：]{match[2]}(?!\d)',target_visible) else match[0]
+    source_visible=re.sub(r'(?:晚上?|晚间)\s*(1[01]|[1-9])[:：](\d{2})',evening,source_visible)
+    if base_lang == 'es' and re.search(r'\bmayor\s+poder\b',target_visible,re.I):
+        source_visible=re.sub(r'战力排名第1(?:名|者)?','战力最高',source_visible)
+    if re.search(r'\b(?:off|discount|descuento|desconto)\b',target_visible,re.I):
+        def discount(match):
+            off=Decimal(100)-Decimal(match[1])*10
+            return '折扣' if re.search(rf'(?<!\d){off.normalize():f}(?:[.,]0+)?\s*%',target_visible) else match[0]
+        source_visible=re.sub(r'(\d+(?:\.\d+)?)折',discount,source_visible)
     target_numbers = numeric_values(target_visible)
     if base_lang in WORDS:
         # Strip cross-language words (PT "dos" is a preposition, ES "dos" is 2).
@@ -570,6 +626,9 @@ def pair_integrity_issues(row: dict[str, Any], lang: str, target: str, punctuati
         if re.search(r'每[^，。；\n]{0,16}1\s*(?:次|个|名|辆)', source_visible):
             each = r'\b(?:each|every|per)\b' if base_lang == 'en' else r'\bcada\b'
             if re.search(each, target_visible, re.I): target_numbers.add(Decimal(1))
+    for number in re.findall(r'双(\d{1,2})',source_visible):
+        if re.search(rf'(?<!\d){number}[./]{number}\.?(?!\d)',target_visible):
+            target_numbers.add(Decimal(number))
     if base_lang == 'de':
         months=('Januar','Februar','März','April','Mai','Juni','Juli','August','September','Oktober','November','Dezember')
         def localized_date_range(match):
@@ -745,11 +804,28 @@ def _looks_like_translation_sheet(headers: list[str], target_langs: list[str]) -
     return bool(header_set.intersection(SOURCE_HEADERS))
 
 
-def readback_gate(delivery_dir: Path, *, target_langs: list[str], punctuation_mode: str | None = None) -> dict[str, Any]:
+def readback_gate(delivery_dir: Path, *, target_langs: list[str], punctuation_mode: str | None = None,
+                  scope_cache: Path | None = None) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     files = []
     checked_cells = 0
     checked_workbooks = 0
+    scope = None
+    scope_seen = set()
+    scope_languages = {}
+    if scope_cache is not None:
+        scope = set()
+        if not scope_cache.is_file():
+            add_issue(issues, 'readback_scope_missing', str(scope_cache), '', 'scope cache is missing')
+        else:
+            for item in read_jsonl(scope_cache):
+                for lang in target_langs:
+                    if lang.upper() in explicit_translation_langs(item):
+                        scope.add((str(item.get('source_file') or ''), str(item.get('sheet') or ''), int(item.get('row') or 0), lang.upper()))
+            for name, sheet_name, _, lang in scope:
+                scope_languages.setdefault((name, sheet_name), set()).add(lang)
+        if not scope:
+            add_issue(issues, 'readback_scope_empty', str(scope_cache), '', 'scope contains no requested target cells')
     if not delivery_dir.exists():
         add_issue(issues, "delivery_dir_missing", str(delivery_dir), "", "delivery directory does not exist")
         return {"delivery_dir": str(delivery_dir), "exists": False, "hard_blockers": len(issues), "issues": issues, "files": files}
@@ -767,6 +843,8 @@ def readback_gate(delivery_dir: Path, *, target_langs: list[str], punctuation_mo
         recognized = False
         try:
             for sheet in workbook.worksheets:
+                if scope is not None and (path.name, sheet.title) not in scope_languages:
+                    continue
                 first_row = next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), ())
                 headers = [str(value).strip().upper() if value is not None else "" for value in first_row]
                 if not _looks_like_translation_sheet(headers, target_langs):
@@ -785,6 +863,8 @@ def readback_gate(delivery_dir: Path, *, target_langs: list[str], punctuation_mo
                 )
                 target_columns: list[tuple[str, int]] = []
                 for lang in target_langs:
+                    if scope is not None and lang.upper() not in scope_languages[(path.name, sheet.title)]:
+                        continue
                     candidates = {name.upper() for name in target_header_candidates(lang)}
                     matches = [i for i, header in enumerate(headers) if header in candidates and i != id_col]
                     if len(matches) > 1:
@@ -806,6 +886,10 @@ def readback_gate(delivery_dir: Path, *, target_langs: list[str], punctuation_mo
                         ):
                             continue
                     for lang, col_index in target_columns:
+                        scoped_cell = (path.name, sheet.title, row_index, lang.upper())
+                        if scope is not None and scoped_cell not in scope:
+                            continue
+                        scope_seen.add(scoped_cell)
                         checked_cells += 1
                         value = row_values[col_index] if col_index < len(row_values) else None
                         if value is None or str(value).strip() == "":
@@ -821,6 +905,9 @@ def readback_gate(delivery_dir: Path, *, target_langs: list[str], punctuation_mo
         finally:
             workbook.close()
 
+    if scope is not None:
+        for name, sheet, row_index, lang in sorted(scope - scope_seen):
+            add_issue(issues, 'readback_scope_cell_missing', f'{name}:{sheet}!R{row_index}', lang, 'requested scope cell was not read')
     if not checked_workbooks or not checked_cells:
         add_issue(issues, "empty_delivery", str(delivery_dir), "", "no translated cells were checked")
     by_type = Counter(issue["type"] for issue in issues)
@@ -830,6 +917,7 @@ def readback_gate(delivery_dir: Path, *, target_langs: list[str], punctuation_mo
         "file_count": len(files),
         "checked_workbooks": checked_workbooks,
         "checked_target_cells": checked_cells,
+        "scope_cache": str(scope_cache) if scope_cache else None,
         "files": files,
         "target_languages": target_langs,
         "hard_blockers": len(issues),
@@ -881,6 +969,7 @@ def main(argv: list[str] | None = None) -> int:
     readback.add_argument("--delivery-dir", required=True, type=Path)
     readback.add_argument("--target-langs", required=True)
     readback.add_argument("--punctuation-mode", choices=["ascii", "typographic"])
+    readback.add_argument("--scope-cache", type=Path, help="Explicit accepted cache for a partial update; missing scope cells still block.")
     readback.add_argument("--out", type=Path)
     readback.add_argument("--quiet", action="store_true")
 
@@ -909,7 +998,7 @@ def main(argv: list[str] | None = None) -> int:
         write_or_print(result, args.out, quiet=args.quiet)
         return 0
     if args.command == "readback-gate":
-        result = readback_gate(args.delivery_dir, target_langs=parse_langs(args.target_langs), punctuation_mode=args.punctuation_mode)
+        result = readback_gate(args.delivery_dir, target_langs=parse_langs(args.target_langs), punctuation_mode=args.punctuation_mode, scope_cache=args.scope_cache)
         write_or_print(result, args.out, quiet=args.quiet)
         return 0 if result["hard_blockers"] == 0 else 1
     return 2

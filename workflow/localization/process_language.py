@@ -29,6 +29,7 @@ from utils.excel_reader import get_text_pairs, read_language_file, resolve_langu
 from utils.language_detection import inspect_language_file
 from utils.quality_harness import scan_workbook
 from utils.source_reference import collect_english_references, normalize_source_mode
+from utils.readability_checker import TEXT_TYPE_HEADERS
 from utils.process_language_terms import (  # noqa: F401  (re-exported)
     LANG_TERM_PATTERNS,
     _load_term_base,
@@ -136,6 +137,7 @@ def run_machine_review(
 
     states: dict[RowId, RowState] = {}
     skipped = 0
+    type_col = next((col for col in df.columns if str(col).strip().lower() in TEXT_TYPE_HEADERS), None)
     for pair_index, row in pairs.iterrows():
         rid = _coerce_row_id(row['id'])
         if rid is None:
@@ -143,6 +145,7 @@ def run_machine_review(
             continue
         state = RowState(rid, str(row['original']), str(row['translation']))
         reference = english_references.get(pair_index)
+        state.text_type = str(df.at[pair_index, type_col] or '') if type_col is not None else ''
         state.source_mode = source_mode
         state.reference_en = reference.text if reference else ''
         state.reference_en_status = reference.status if reference else 'not_requested'

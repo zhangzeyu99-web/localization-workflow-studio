@@ -29,7 +29,9 @@ Style target:
 - Title Case policy: {{style_rules.title_case}}
 - Sentence case policy: {{style_rules.sentence_case}}
 
-Compact UI and gameplay instructions (when requested by the user or project):
+Compact UI labels (default); compact gameplay instructions when requested by the user or project:
+- For short purchase-limit, count, quantity, and remaining-amount UI labels, default to a compact label plus its counter, not an explanatory sentence. Keep necessary event/daily/cumulative scope; omit purchase wording only where verified shop/item context makes it unambiguous. Preserve counter tokens, order, and separators such as {0}/{1} exactly. Apply natural concise phrasing separately in every target language; do not impose English word counts.
+- Keep this shortening local to the UI usage. Do not rename the glossary term or rewrite its occurrences in prose/dialogue, reopen old deliveries, or expand a user-approved accurate short label during proofreading without a concrete meaning or language defect.
 - Follow the current project prompt and the latest user-approved compact copy. Do not replace a suitable current version with an older local suggestion just because the suggestion has fewer characters.
 - Prefer common short verbs and direct action-result phrasing with clear necessary objects. Do not force pronouns, omitted objects, longer synonyms, or literary metaphors merely to minimize character count; keep natural, unambiguous contextual omissions.
 - Remove redundant descriptions while preserving gameplay-critical actions, objects, resources, quantities, conditions, restrictions, counts, ranges, negation, probabilities, and timing. Do not turn contextual shortening into a global proper-name change.

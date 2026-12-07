@@ -627,7 +627,7 @@ def _load_translation_cache(
         exact_term = (term_lookup or {}).get(source.strip(), {})
         exact_hits = [{'source': source, 'category': exact_term.get('category', '')}] if isinstance(exact_term, dict) else []
         is_name = requires_name_semantic_check({**row, 'cn': source, 'term_hits': exact_hits})
-        if is_name and row.get('language_quality_policy_version') != QUALITY_POLICY_VERSION:
+        if (lang == 'vi' or is_name) and row.get('language_quality_policy_version') != QUALITY_POLICY_VERSION:
             continue
         if is_name and term_lookup is not None and row.get('term_hits') != _term_hits(source, term_lookup):
             continue

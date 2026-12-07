@@ -25,16 +25,21 @@ DURATION_UNITS = {
 COUNTS = {'en': r'times?|hits?|strikes?|attacks?', 'es': r'veces|vez|golpes?|ataques?', 'pt': r'vezes|vez|golpes?|ataques?'}
 EACH = {'en': r'\b(?:each|every|per)\b', 'es': r'\bcada\b', 'pt': r'\bcada\b'}
 PER_HIT = {
-    'en': r'\b(?:each|every)\b.{0,30}\b(?:deal|deals|dealing|hit|attack|strike|time)|\b(?:per|with each)\s+(?:hit|attack|strike)',
+    'en': r'\b(?:each|every)\b.{0,30}\b(?:deal|deals|dealing|hit|attack|strike|tick|time)|\b(?:per|with each)\s+(?:hit|attack|strike|tick)',
     'es': r'\bcada\s+(?:golpe|ataque|vez|uno|una)|\bpor\s+(?:golpe|ataque)',
-    'pt': r'\bcada\s+(?:golpe|ataque|vez|um|uma)|\bpor\s+(?:golpe|ataque)',
+    'pt': r'\bcada\s+(?:golpe|acerto|ataque|ativação|vez|um|uma)|\bpor\s+(?:golpe|acerto|ataque|vez)',
 }
 SOURCE_UNITS = {'小时': 'hour', '分钟': 'minute', '秒钟': 'second', '秒': 'second', '天': 'day', '次': 'count'}
 SOURCE_RE = re.compile(r'(?<![\d.])(?P<number>\d+(?:\.\d+)?)\s*(?P<unit>小时|分钟|秒钟|秒|天|次)')
 
 
 def visible_text(text: str) -> str:
-    return re.sub(r'<[^>]*>|\[[^\]]*\]|\{[^{}]*\}|#[A-Za-z]\d*#|##\d+', ' ', str(text or ''))
+    text = re.sub(r'\$\(\d+,', ' ', str(text or ''))
+    if re.search(r'(?m)^\s*1[.、]',text):
+        text=re.sub(r'(?m)^(\s*\d+)\.(?=\d+(?:分钟|小时|秒|天))',r'\1. ',text)
+    # Square brackets also wrap readable labels; strip only recognized code tags.
+    text = re.sub(r'\[(?:/?(?:color|size|font|b|i|u|s|url|img|sprite)|[csbpv]\d+)(?:=[^\]]*)?\]', ' ', text, flags=re.I)
+    return re.sub(r'<[^>]*>|\{[^{}]*\}|#[A-Za-z]\d*#|##\d+', ' ', text)
 
 
 def _language(lang: str) -> str:
@@ -60,10 +65,16 @@ def quantity_issues(source: str, target: str, lang: str) -> list[tuple[str, str]
     src, dst = visible_text(source), visible_text(target)
     issues = []
     for match in SOURCE_RE.finditer(src):
+        # An item-list quantity cannot borrow a unit from the next item's name.
+        if re.search(r'[\r\n]', match[0]) and re.search(r'[*×]\s*$', src[:match.start()]):
+            continue
         amount = Decimal(match['number'])
         role = SOURCE_UNITS[match['unit']]
         if role == 'count':
             available = _amounts(dst, COUNTS[lang], lang)
+            if lang == 'es' and re.search(r'第[\d，,、\s]+$',src[:match.start()]):
+                for listing in re.finditer(r'\b(?:veces|intentos|visualizaciones)\s+((?:\d+\s*(?:,|y)?\s*)+)',dst,re.I):
+                    available.update(Decimal(value) for value in re.findall(r'\d+',listing[1]))
             if lang == 'en':
                 if re.search(r'\bonce\b', dst, re.I): available.add(Decimal(1))
                 if re.search(r'\btwice\b', dst, re.I): available.add(Decimal(2))
@@ -90,8 +101,14 @@ def quantity_issues(source: str, target: str, lang: str) -> list[tuple[str, str]
                 if re.search(rf'\b{every}\s+(?:{units})\b', dst, re.I):
                     available.add(Decimal(1))
             if role == 'day':
+                if lang == 'es' and amount == 1 and re.search(r'每隔?\s*$',src[:match.start()]) and re.search(r'\bal d[ií]a\b',dst,re.I):
+                    available.add(Decimal(1))
+                if lang == 'es' and re.search(r'第\s*$',src[:match.start()]):
+                    ordinals={'primer':1,'primero':1,'segundo':2,'tercer':3,'tercero':3,'cuarto':4,'quinto':5,'sexto':6,'séptimo':7,'octavo':8,'noveno':9,'décimo':10}
+                    available.update(Decimal(value) for word,value in ordinals.items() if re.search(r'\b'+word+r'\s+d[ií]a\b',dst,re.I))
+                    available.update(Decimal(value) for value in re.findall(r'(\d+)\.\s*[ºª]\s+d[ií]a\b',dst,re.I))
                 # Server Day 28 / days 1-4 are ordinal labels, not durations.
-                for day in re.finditer(rf'\b(?:{units})\s+(\d+)(?:\s*[-–]\s*(\d+))?', dst, re.I):
+                for day in re.finditer(rf'\b(?:{units})\s+(\d+)(?:\s*(?:[-–~]|to|through|al|a|até|ao)\s*(\d+))?', dst, re.I):
                     available.update(Decimal(x) for x in day.groups() if x)
             if amount not in available:
                 issues.append(('quantity_duration_mismatch', f'Unmatched duration value/unit: {match[0]} ({role})'))

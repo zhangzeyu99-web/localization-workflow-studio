@@ -424,12 +424,19 @@ def main(argv: list[str] | None = None) -> int:
     report.add_argument("--manifest", required=True, type=Path)
     report.add_argument("--reason", required=True)
     report.add_argument("--next-report-at", required=True)
+    report.add_argument("--promised-by", help="Latest completion time actually shared, with timezone.")
     report.add_argument("--out", type=Path)
+
+    layout = sub.add_parser("check-excel-layout", help="Inspect a local Excel candidate without modifying it.")
+    layout.add_argument("--workbook", required=True, type=Path)
+    layout.add_argument("--out", type=Path)
+
+    from utils.relay_runtime import MAX_API_CONCURRENCY
 
     resume = sub.add_parser("resume", help="Resume saved API task without resending accepted cells.")
     resume.add_argument("--manifest", required=True, type=Path)
     resume.add_argument("--retry-failed", action="store_true")
-    resume.add_argument("--api-concurrency", type=int, choices=range(1, 6))
+    resume.add_argument("--api-concurrency", type=int, choices=range(1, MAX_API_CONCURRENCY + 1))
     resume.add_argument("--out", type=Path)
 
     reconcile = sub.add_parser(
@@ -457,13 +464,19 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--review-relay-config", type=Path)
     run.add_argument("--audit-relay-config", type=Path)
     run.add_argument("--task-mode", choices=["translate", "review"], default="translate")
-    run.add_argument("--api-concurrency", type=int, choices=range(1, 6), default=4)
+    run.add_argument("--api-concurrency", type=int, choices=range(1, MAX_API_CONCURRENCY + 1), default=4)
     run.add_argument("--retry-failed", action="store_true")
     run.add_argument("--proofread-mode", choices=["basic", "sampled", "full"], default="basic")
+    run.add_argument("--audit-policy", choices=["all", "risk_tiered"], default="all")
+    run.add_argument(
+        "--retranslate-marked",
+        action="store_true",
+        help="In review mode, cleanly retranslate rows explicitly marked as source-changed/new instead of anchoring on stale translations.",
+    )
     run.add_argument("--delivery-dir", type=Path)
     run.add_argument("--batch-size", type=int, default=60)
     run.add_argument("--workers", type=int, default=4)
-    run.add_argument("--proofread-batch-size", type=int, default=30)
+    run.add_argument("--proofread-batch-size", type=int, default=50)
     run.add_argument("--proofread-workers", type=int, default=4)
     run.add_argument("--source-mode", choices=["cn", "cn+en", "en"], default="cn")
     run.add_argument("--style-hint-file", type=Path, help="UTF-8 project meaning, terminology and style guidance")
@@ -515,7 +528,10 @@ def main(argv: list[str] | None = None) -> int:
         write_or_print(payload, args.out)
         return 0 if manifest["status"] == "api_smoke_passed" else 1
     if args.command == "status":
-        payload = workflow_status(load_manifest(args.manifest))
+        manifest = load_manifest(args.manifest)
+        reporting_path = args.manifest.with_suffix('.reporting.json')
+        manifest.setdefault('reporting', {}).update(read_json(reporting_path))
+        payload = workflow_status(manifest)
         progress = args.manifest.parent / 'relay_progress.json'
         if progress.exists():
             payload['relay'] = read_json(progress)
@@ -530,13 +546,28 @@ def main(argv: list[str] | None = None) -> int:
         if deadline.tzinfo is None or deadline <= datetime.now().astimezone():
             raise ValueError('next report time must be in the future with an explicit timezone')
         manifest = load_manifest(args.manifest)
-        manifest.setdefault('reporting', {}).update(
+        reporting_path = args.manifest.with_suffix('.reporting.json')
+        reporting = read_json(reporting_path)
+        if args.promised_by:
+            promised = datetime.fromisoformat(args.promised_by.replace('Z', '+00:00'))
+            if promised.tzinfo is None:
+                raise ValueError('promised completion time must have an explicit timezone')
+            reporting['promised_by'] = promised.isoformat(timespec='seconds')
+        reporting.update(
             last_reported_at=datetime.now().astimezone().isoformat(timespec='seconds'),
             last_report_reason=args.reason, next_report_at=deadline.isoformat(timespec='seconds'),
         )
-        save_manifest(manifest)
+        write_json(reporting_path, reporting)
+        manifest.setdefault('reporting', {}).update(reporting)
         write_or_print(workflow_status(manifest), args.out)
         return 0
+    if args.command == "check-excel-layout":
+        from utils.xlsx_layout_probe import check_excel_layout
+        if args.out and args.out.suffix.lower() != '.json':
+            raise ValueError('layout report output must be a .json file')
+        result = check_excel_layout(args.workbook)
+        write_or_print(result, args.out)
+        return 0 if result['no_height_risk'] else 1
     if args.command == "resume":
         from dataclasses import asdict
         from utils.large_text_multilingual_pipeline import resume_pipeline
@@ -584,6 +615,8 @@ def main(argv: list[str] | None = None) -> int:
             retry_failed=args.retry_failed,
             review_relay_config=args.review_relay_config,
             audit_relay_config=args.audit_relay_config,
+            audit_policy=args.audit_policy,
+            retranslate_marked=args.retranslate_marked,
             style_hint_file=args.style_hint_file,
         )
         payload = asdict(result)

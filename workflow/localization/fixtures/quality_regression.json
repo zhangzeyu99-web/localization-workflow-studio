@@ -2,6 +2,12 @@
   "version": 1,
   "description": "Regression cases distilled from real localization delivery failures.",
   "semantic_constraint_cases": [
+    {"name":"exclusion-obtain-equivalent","source":"随机获得一个宝石（无法获得环宝石）","target":"Obtén una gema aleatoria (excepto gemas de anillo).","lang":"ES","expected":[]},
+    {"name":"exclusion-not-general-prohibition","source":"无法使用该道具","target":"Usa el objeto excepto el anillo.","lang":"ES","expected":["semantic_negation_missing"]},
+    {"name":"exclusion-must-not-allow-affected-reward","source":"无法获得红色奖励","target":"Puedes obtener recompensas rojas excepto los bonos","lang":"ES","expected":["semantic_negation_missing"]},
+    {"name":"insufficient-resource-exception-still-blocks-assistance","source":"体力不足无法助战","target":"É possível prestar assistência com vigor insuficiente","lang":"PT","expected":["semantic_negation_missing"]},
+    {"name":"unrelated-prerequisite-does-not-preserve-prohibition","source":"未通关第一关不能扫荡","target":"You must Raid before clearing Stage 1","lang":"EN","expected":["semantic_negation_missing"]},
+    {"name":"adjacency-must-not-be-inverted","source":"不相邻无法前往","target":"Can only travel to non-adjacent areas","lang":"EN","expected":["semantic_negation_missing"]},
     {"name": "entity-action-enemy-loss", "source": "编队2英雄攻击敌方基地时攻击力提升", "target": "El ATQ del héroe aumenta al defender la base", "lang": "ES", "expected": ["semantic_entity_number_missing", "semantic_action_condition_missing", "semantic_enemy_scope_missing"]},
     {"name": "valid-formation", "source": "编队2英雄攻击敌方基地时攻击力提升", "target": "El ATQ de los héroes de la Formación 2 aumenta al atacar una base enemiga", "lang": "ES", "expected": []},
     {"name": "entity-other-number", "source": "编队2英雄防守基地时攻击力提升", "target": "Hero ATK increases by 2% when defending the base", "lang": "EN", "expected": ["semantic_entity_number_missing"]},
@@ -18,6 +24,44 @@
     {"name": "only-equivalence", "source": "不是相同的装备无法合成", "target": "Only identical gear can be fused", "lang": "EN", "expected": []}
   ],
   "quantity_guard_cases": [
+    {"name":"ordinal-digit-day","source":"开服第5天发奖励","target":"Recompensas el 5.º día del servidor","lang":"ES","expected":[]},
+    {"name":"ordinal-day-range","source":"第1~3天开放","target":"Abierto del día 1 al 3","lang":"ES","expected":[]},
+    {"name":"list-number-not-duration","source":"1.说明\n2.10分钟后开放","target":"1. Reglas\n2. Abre tras 10 minutos","lang":"ES","expected":[]},
+    {"name":"daily-frequency-al-dia","source":"每隔1天开放1次争夺","target":"1 batalla de conquista al día","lang":"ES","expected":[]},
+    {"name":"ordinal-day-second","source":"活动结束第2天发奖励","target":"Recompensas el segundo día después del evento","lang":"ES","expected":[]},
+    {"name":"ordinal-day-wrong","source":"活动结束第2天发奖励","target":"Recompensas el tercer día después del evento","lang":"ES","expected":["quantity_duration_mismatch"]},
+    {"name":"ordinal-visit-list","source":"第1,3,6次可领取","target":"Se puede reclamar las veces 1, 3 y 6","lang":"ES","expected":[]},
+    {"name":"ordinal-visit-list-missing","source":"第1,3,6次可领取","target":"Se puede reclamar las veces 1, 3 y 5","lang":"ES","expected":["quantity_count_missing"]},
+    {"name":"readable-bracket-count","source":"【3次】","target":"[3 veces]","lang":"ES","expected":[]},
+    {"name":"readable-bracket-count-wrong","source":"【3次】","target":"[2 veces]","lang":"ES","expected":["quantity_count_missing"]},
+  {
+    "name": "EN-item-count-next-line-name",
+    "source": "材料*1\n天界石*1",
+    "target": "Material*1\nCelestial Stone*1",
+    "lang": "EN",
+    "expected": []
+  },
+  {
+    "name": "ES-item-count-next-line-name",
+    "source": "材料*1\n天界石*1",
+    "target": "Material*1\nPiedra celestial*1",
+    "lang": "ES",
+    "expected": []
+  },
+  {
+    "name": "PT-item-count-next-line-name",
+    "source": "材料*1\n天界石*1",
+    "target": "Material*1\nPedra celestial*1",
+    "lang": "PT",
+    "expected": []
+  },
+  {
+    "name": "EN-cross-line-real-day-missing",
+    "source": "效果持续1\n天",
+    "target": "Effect lasts",
+    "lang": "EN",
+    "expected": ["quantity_duration_mismatch"]
+  },
   {
     "name": "EN-missing-hour-0",
     "source": "0小时治疗加速",
@@ -575,6 +619,35 @@
     {"category": "资源", "required": false}
   ],
   "cases": [
+    {"id":"numeric-double-day-spanish","source":"双11累充","translation":"Recarga acumulada del 11.11","lang":"es","expected_issues":[]},
+    {"id":"numeric-double-day-slash","source":"双11活动","translation":"Événement du 11/11","lang":"fr","expected_issues":[]},
+    {"id":"numeric-korean-month-name","source":"10월14일","translation":"14. Oktober","lang":"de","expected_issues":[]},
+    {"id":"numeric-korean-day-wrong","source":"10월14일","translation":"15. Oktober","lang":"de","expected_issues":["number_missing"]},
+    {"id":"numeric-list-duration","source":"1.说明\n2.10分钟后开放","translation":"1. Regeln\n2. Öffnet nach 10 Minuten","lang":"de","expected_issues":[]},
+    {"id":"numeric-item-before-wan-name","source":"卷轴*4\n万古石*1","translation":"Rolle*4\nUralter Stein*1","lang":"de","expected_issues":[]},
+    {"id":"numeric-hour-list","source":"每天1,11,15,18,22时刷新","translation":"Täglich um 1, 11, 15, 18 und 22 Uhr","lang":"de","expected_issues":[]},
+    {"id":"numeric-clock-reference-range","source":"23点-次日18点开放","translation":"Von 23 Uhr bis 18 Uhr am Folgetag geöffnet","lang":"de","expected_issues":[]},
+    {"id":"numeric-double-day-name","source":"双11活动","translation":"11.11.-Event","lang":"de","expected_issues":[]},
+    {"id":"numeric-first-power-superlative","source":"战力排名第1者成为团长","translation":"Quien tenga el mayor poder se convierte en líder","lang":"es","expected_issues":[]},
+    {"id":"numeric-first-power-not-superlative","source":"战力排名第1者成为团长","translation":"Quien tenga poder se convierte en líder","lang":"es","expected_issues":["number_missing"]},
+    {"id":"numeric-million-de","source":"100万金币","translation":"1 Mio. Gold","lang":"de","expected_issues":[]},
+    {"id":"numeric-million-fr-plural","source":"1亿金币","translation":"100 millions de pièces d'or","lang":"fr","expected_issues":[]},
+    {"id":"numeric-bracket-visible-level","source":"【250级可使用】","translation":"[Ab Stufe 250 verwendbar]","lang":"de","expected_issues":[]},
+    {"id":"numeric-bracket-wrong-level","source":"【250级可使用】","translation":"[Ab Stufe 200 verwendbar]","lang":"de","expected_issues":["number_missing"]},
+    {"id":"numeric-item-list-single-star","source":"符文*1,200w金币","translation":"Rune*1, 2M Gold","lang":"de","expected_issues":[]},
+    {"id":"numeric-list-heading-level","source":"4.320级开启","translation":"4. Freigeschaltet ab Stufe 320","lang":"de","expected_issues":[]},
+    {"id":"numeric-list-heading-time","source":"3.14:00开启","translation":"3. Beginn um 14:00","lang":"de","expected_issues":[]},
+    {"id":"numeric-time-comma-list","source":"每天16:00,21:30开放","translation":"Täglich um 16:00 und 21:30 geöffnet","lang":"de","expected_issues":[]},
+    {"id":"numeric-ordinal-list","source":"第1,3,6次可领取","translation":"Se puede reclamar las veces 1, 3 y 6","lang":"es","expected_issues":[]},
+    {"id":"numeric-evening-time","source":"每周五晚9:00开始","translation":"Comienza cada viernes a las 21:00","lang":"es","expected_issues":[]},
+    {"id":"numeric-evening-time-wrong","source":"每周五晚9:00开始","translation":"Comienza cada viernes a las 20:00","lang":"es","expected_issues":["number_missing"]},
+    {"id":"numeric-discount-conversion","source":"礼包享6折优惠","translation":"40% de descuento en el paquete","lang":"es","expected_issues":[]},
+    {"id":"numeric-discount-wrong","source":"礼包享6折优惠","translation":"50% de descuento en el paquete","lang":"es","expected_issues":["number_missing"]},
+    {"id":"numeric-discount-keeps-other-six","source":"6级礼包享6折优惠","translation":"40% de descuento en el paquete","lang":"es","expected_issues":["number_missing"]},
+    {"id":"runtime-amount-visible-number","source":"攻击增加$(1,100)","translation":"Erhöht den $(1,Angriff um 100).","lang":"de","expected_issues":[]},
+    {"id":"runtime-amount-visible-number-missing","source":"攻击增加$(1,100)","translation":"Erhöht den $(1,Angriff um 99).","lang":"de","expected_issues":["number_missing"]},
+    {"id":"runtime-time-visible-number","source":"活动$(4,晚上23:00)开始","translation":"Beginn um $(4,23:00).","lang":"de","expected_issues":[]},
+    {"id":"runtime-time-visible-number-missing","source":"活动$(4,晚上23:00)开始","translation":"Beginn um $(4,22:00).","lang":"de","expected_issues":["number_missing"]},
     {
       "id": "bad-json-source-truncated",
       "source": "[[\"领取奖励\"]",
@@ -628,6 +701,20 @@
       "source": "[\"点击跨区入口查看详情\"]",
       "translation": "[\"Tap \\\"Cross-Region\\\" for details\"]",
       "expected_issues": []
+    },
+    {
+      "id": "good-explicit-chapter-title-warning",
+      "source": "最后警告",
+      "translation": "Final Warning",
+      "text_type": "chapter_title",
+      "expected_issues": []
+    },
+    {
+      "id": "bad-system-title-case-warning",
+      "source": "最后警告",
+      "translation": "Final Warning",
+      "text_type": "system",
+      "expected_issues": ["title_case_overuse"]
     },
     {
       "id": "bad-title-case-too-many-roles",
@@ -1050,6 +1137,20 @@
       "translation": "Flame Strike",
       "name_type": "ui_skill_name",
       "expected_issues": ["name_translation_collision_watch"]
+    },
+    {
+      "id": "good-annotated-section-title-case",
+      "source": "还不能说",
+      "translation": "Can't Say Yet",
+      "text_type": "剧情小节标题；凝练短小，适合章节标题展示",
+      "expected_issues": []
+    },
+    {
+      "id": "bad-annotated-non-title-status-title-case",
+      "source": "当前无法进入房间",
+      "translation": "Cannot Enter Room Right Now",
+      "text_type": "错误提示；界面顶部状态说明",
+      "expected_issues": ["title_case_overuse"]
     }
   ]
 }

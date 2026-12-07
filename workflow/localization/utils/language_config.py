@@ -154,7 +154,8 @@ LANGUAGE_OUTPUT_SUFFIX = {
 LANGUAGE_TARGET_HEADERS = {
     "en": ("en", "english", "英语", "英文"),
     "th": ("th", "thai", "泰语", "泰文"),
-    "vi": ("vi", "vie", "vietnamese", "越南语", "越南文"),
+    "vi": ("vi", "vn", "vie", "vietnamese", "越南语", "越南文"),
+    "zh-tw": ("zh_tw", "zh-tw", "繁体中文", "繁體中文"),
     "idn": ("id", "idn", "indonesian", "bahasa indonesia", "印尼", "印尼语", "印度尼西亚语"),
     "fr": ("fr", "french", "法语", "法文"),
     "de": ("de", "german", "德语", "德文"),

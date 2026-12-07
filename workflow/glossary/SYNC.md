@@ -7,3 +7,8 @@
 - 脚本只直接读回本次复制的文件，不生成 SHA 或全目录哈希清单。
 - 同步影响工作台运行入口时，检查工作台对应的精简集成用例；不重复运行上下游整套测试。
 - 具体排除项以 `TARGETS` 配置为准；产品所需 scripts、utils、templates、fixtures 保留，`SYNC.md` 在工作台侧维护。
+
+## 2026-12-07 本地同步基线
+
+- 维护源提交：`84b8001d7f2b5451a1cdf6d41aa46238e50ae71d`（main，「prevent candidate export from overwriting input files」）。
+- 已核对工作台已有的 `glossary_extraction/candidate_export.py` 与该提交一致；本次更新基线记录。维护源在该提交的干净检出上自测通过。
