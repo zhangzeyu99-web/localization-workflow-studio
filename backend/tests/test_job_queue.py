@@ -127,6 +127,17 @@ def test_translation_enqueue_failure_does_not_leave_false_queued_state(monkeypat
     assert "queued_at" not in stored["metadata"]
 
 
+def _dispatch_queued_job(job_id: str) -> None:
+    """Resume after saving settings, without racing a timed blocker on slow runners."""
+    from conftest import wait_for_background_jobs
+
+    queue = _queue()
+    assert queue.get_job(job_id)["status"] == "queued"
+    assert queue.resume_dispatchers() == ["language_table"]
+    wait_for_background_jobs()
+    assert queue.get_job(job_id)["status"] == "completed"
+
+
 def test_qa_handler_loads_settings_after_dispatch_and_restores_operator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -136,24 +147,15 @@ def test_qa_handler_loads_settings_after_dispatch_and_restores_operator(
     import app.workflow as workflow
 
     queue = _queue()
-    release = threading.Event()
-    blocker_started = threading.Event()
     observed: dict[str, Any] = {}
-
-    def blocker(record: dict[str, Any], cancel_event: threading.Event) -> None:
-        _ = record, cancel_event
-        blocker_started.set()
-        release.wait(2.0)
 
     def fake_qa(run_id: str, *, settings: dict[str, Any], cancel_event: threading.Event) -> dict[str, Any]:
         observed.update(run_id=run_id, model=settings["model"], operator=operator_context.current_operator())
         db.update_run(run_id, status="passed")
         return {"run": db.get_run(run_id)}
 
+    queue.shutdown_dispatchers()
     background_jobs.register_handlers()
-    queue.register_handler("blocker", blocker)
-    _enqueue("settings-blocker", job_kind="blocker")
-    assert blocker_started.wait(2.0)
 
     project = db.insert_project("runtime settings", "QA", "")
     run = db.insert_run(project["id"], "qa", "en", metadata={"task_origin": "direct_import"})
@@ -165,8 +167,7 @@ def test_qa_handler_loads_settings_after_dispatch_and_restores_operator(
     assert queue.get_job(f"qa:{run['id']}")["payload"] == {}
 
     save_settings({**DEFAULT_SETTINGS, "provider": "test-fake", "model": "after-enqueue"})
-    release.set()
-    _wait_until(lambda: queue.get_job(f"qa:{run['id']}")["status"] == "completed")
+    _dispatch_queued_job(f"qa:{run['id']}")
 
     assert observed == {"run_id": run["id"], "model": "after-enqueue", "operator": "Alice"}
 
@@ -198,14 +199,7 @@ def test_model_fix_handler_reads_settings_only_when_dispatched(
     import app.workflow as workflow
 
     queue = _queue()
-    release = threading.Event()
-    blocker_started = threading.Event()
     observed: dict[str, Any] = {}
-
-    def blocker(record: dict[str, Any], cancel_event: threading.Event) -> None:
-        _ = record, cancel_event
-        blocker_started.set()
-        release.wait(2.0)
 
     def fake_apply(
         run_id: str,
@@ -219,10 +213,8 @@ def test_model_fix_handler_reads_settings_only_when_dispatched(
         observed.update(run_id=run_id, model=settings["model"])
         return {"model_fixes": [], "qa_result": {"run": {"id": run_id, "status": "passed"}}}
 
+    queue.shutdown_dispatchers()
     background_jobs.register_handlers()
-    queue.register_handler("blocker", blocker)
-    _enqueue("model-settings-blocker", job_kind="blocker")
-    assert blocker_started.wait(2.0)
 
     project = db.insert_project("model fix runtime settings", "QA", "")
     run = db.insert_run(project["id"], "qa", "en", metadata={})
@@ -233,8 +225,7 @@ def test_model_fix_handler_reads_settings_only_when_dispatched(
     assert queued["status"] == "queued"
 
     save_settings({**DEFAULT_SETTINGS, "provider": "test-fake", "model": "after-model-fix"})
-    release.set()
-    _wait_until(lambda: queue.get_job(f"model-fix:{run['id']}")["status"] == "completed")
+    _dispatch_queued_job(f"model-fix:{run['id']}")
 
     assert observed == {"run_id": run["id"], "model": "after-model-fix"}
     assert db.get_run(run["id"])["status"] == "passed"
@@ -248,14 +239,7 @@ def test_multilingual_qa_handler_reads_one_fresh_settings_snapshot_after_dispatc
     import app.workflow.multilingual as multilingual
 
     queue = _queue()
-    release = threading.Event()
-    blocker_started = threading.Event()
     observed: list[str] = []
-
-    def blocker(record: dict[str, Any], cancel_event: threading.Event) -> None:
-        _ = record, cancel_event
-        blocker_started.set()
-        release.wait(2.0)
 
     def fake_qa(run_id: str, *, settings: dict[str, Any], cancel_event: threading.Event) -> dict[str, Any]:
         _ = cancel_event
@@ -263,10 +247,8 @@ def test_multilingual_qa_handler_reads_one_fresh_settings_snapshot_after_dispatc
         db.update_run(run_id, status="passed")
         return {"run": db.get_run(run_id)}
 
+    queue.shutdown_dispatchers()
     background_jobs.register_handlers()
-    queue.register_handler("blocker", blocker)
-    _enqueue("multi-qa-settings-blocker", job_kind="blocker")
-    assert blocker_started.wait(2.0)
     project = db.insert_project("multilingual QA settings", "QA", "")
     child = db.insert_run(
         project["id"],
@@ -284,8 +266,7 @@ def test_multilingual_qa_handler_reads_one_fresh_settings_snapshot_after_dispatc
         [child["id"]],
     )
     save_settings({**DEFAULT_SETTINGS, "provider": "test-fake", "model": "multi-after"})
-    release.set()
-    _wait_until(lambda: queue.get_job(f"multilingual:qa:{project['id']}:source")["status"] == "completed")
+    _dispatch_queued_job(f"multilingual:qa:{project['id']}:source")
 
     assert observed == ["multi-after"]
 

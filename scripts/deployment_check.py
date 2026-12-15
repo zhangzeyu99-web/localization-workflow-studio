@@ -26,7 +26,8 @@ from deployment_auth import (
 
 
 def _print_step(name: str, ok: bool, payload: Any) -> None:
-    print(json.dumps({"step": name, "ok": ok, "result": payload}, ensure_ascii=False))
+    # JSON escapes preserve Unicode while remaining safe on legacy Windows stdout.
+    print(json.dumps({"step": name, "ok": ok, "result": payload}, ensure_ascii=True))
 
 
 def _expected_version(value: str | None = None) -> str:

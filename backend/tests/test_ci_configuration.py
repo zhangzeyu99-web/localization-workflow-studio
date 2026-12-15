@@ -140,10 +140,13 @@ def test_ci_extracted_smokes_use_the_same_zip_and_verify_profile_boundaries() ->
     assert "start-workbench.ps1" in local_job
     assert "stop-workbench.ps1" in local_job
     assert "projects/smoke-deep-link" in local_job
+    assert "@(Invoke-RestMethod" not in local_job
+    assert "$ActiveJobs.Count -ne 0" in local_job
+    assert "$Projects.Where(" in local_job
     assert "--expect-runtime-profile local-off" in local_job
     assert "LWS_EXPECT_RUNTIME_PROFILE = 'local-off'" in local_job
 
-    assert "ubuntu-latest" in cloud_job
+    assert "runs-on: ubuntu-24.04" in cloud_job
     for trust_contract in (
         "CA_CERT=",
         "SERVER_CERT=",
