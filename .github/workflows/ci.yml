@@ -260,8 +260,11 @@ jobs:
               Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'local-stability-check.jsonl')
             if ($LASTEXITCODE -ne 0) { throw 'stability check failed' }
             if (-not (Select-String -Quiet -Path (Join-Path $env:RUNNER_TEMP 'local-stability-check.jsonl') -Pattern '^deleted_project=')) { throw 'stability project was not deleted' }
-            if (@(Invoke-RestMethod http://127.0.0.1:15175/api/system/active-jobs).Count -ne 0) { throw 'active jobs remain after stability smoke' }
-            $Projects = @(Invoke-RestMethod http://127.0.0.1:15175/api/projects)
+            # Invoke-RestMethod returns a JSON array as one pipeline object. An outer @() counts that wrapper.
+            $ActiveJobs = Invoke-RestMethod http://127.0.0.1:15175/api/system/active-jobs
+            $Projects = Invoke-RestMethod http://127.0.0.1:15175/api/projects
+            if ($ActiveJobs -isnot [array] -or $Projects -isnot [array]) { throw 'cleanup endpoints must return arrays' }
+            if ($ActiveJobs.Count -ne 0) { throw 'active jobs remain after stability smoke' }
             if ($Projects.Where({ $_.name -like 'STABILITY-*' }).Count -ne 0) { throw 'stability project remains after cleanup' }
 
             $env:E2E_BASE_URL = 'http://127.0.0.1:15175'
